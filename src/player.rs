@@ -38,12 +38,51 @@ pub enum Event {
     Error(String),
 }
 
+/// Состояние завершения воспроизведения и границы диапазона `play_range`.
+///
+/// После `Event::Finished` (конец файла или конец предпросмотра диапазона)
+/// playbin остаётся на EOS и/или с активным `stop`: повторный `play()` должен
+/// снять границу `stop` и перемотать в начало файла либо проигранного диапазона.
+#[derive(Debug, Default)]
+struct PlaybackBoundary {
+    finished: bool,
+    range_start: Option<gst::ClockTime>,
+}
+
+impl PlaybackBoundary {
+    fn on_finished(&mut self) {
+        self.finished = true;
+    }
+
+    fn on_play_range(&mut self, start: gst::ClockTime) {
+        self.finished = false;
+        self.range_start = Some(start);
+    }
+
+    fn on_seek(&mut self) {
+        self.finished = false;
+        self.range_start = None;
+    }
+
+    /// Если воспроизведение завершилось по EOS/границе, возвращает позицию,
+    /// с которой нужно перезапуститься (сняв `stop`), и сбрасывает флаг.
+    fn take_restart_pos(&mut self) -> Option<gst::ClockTime> {
+        if self.finished {
+            self.finished = false;
+            Some(self.range_start.take().unwrap_or(gst::ClockTime::ZERO))
+        } else {
+            None
+        }
+    }
+}
+
 pub struct Player {
     playbin: gst::Element,
     bus: gst::Bus,
     latest: Arc<Mutex<Option<gst::Sample>>>,
     pub info: MediaInfo,
     playing: bool,
+    boundary: PlaybackBoundary,
     /// Выбранная дорожка. playbin применяет выбор, когда пойдут данные, и до
     /// этого `current-audio` показывает прежнюю — окну нужен выбор.
     selected_audio: i32,
@@ -133,6 +172,7 @@ impl Player {
             latest,
             info,
             playing: false,
+            boundary: PlaybackBoundary::default(),
             selected_audio: 0,
         })
     }
@@ -142,6 +182,20 @@ impl Player {
     }
 
     pub fn play(&mut self) {
+        if let Some(start) = self.boundary.take_restart_pos() {
+            // Снимаем границу `stop` и перематываем в начало файла или диапазона,
+            // чтобы повторный «Играть» после Event::Finished не упирался в EOS.
+            if let Err(e) = self.playbin.seek(
+                1.0,
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::SeekType::Set,
+                start,
+                gst::SeekType::Set,
+                gst::ClockTime::NONE,
+            ) {
+                log::debug!("сброс границы при повторном запуске не удался: {e}");
+            }
+        }
         if self.playbin.set_state(gst::State::Playing).is_ok() {
             self.playing = true;
         }
@@ -154,19 +208,30 @@ impl Player {
 
     /// Переход. `accurate` — точно в кадр (медленнее); без него — к
     /// ближайшему ключевому кадру, для перетаскивания ползунка.
-    pub fn seek(&self, t: gst::ClockTime, accurate: bool) {
+    pub fn seek(&mut self, t: gst::ClockTime, accurate: bool) {
+        self.boundary.on_seek();
         let flags = if accurate {
             gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE
         } else {
             gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT
         };
-        if let Err(e) = self.playbin.seek_simple(flags, t) {
+        // Явно сбрасываем `stop` в NONE: `seek_simple` оставляет границу от
+        // прошлого `play_range`.
+        if let Err(e) = self.playbin.seek(
+            1.0,
+            flags,
+            gst::SeekType::Set,
+            t,
+            gst::SeekType::Set,
+            gst::ClockTime::NONE,
+        ) {
             log::debug!("переход не удался: {e}");
         }
     }
 
     /// Проигрывает `[start, end)` и останавливается — предпросмотр обрезки.
     pub fn play_range(&mut self, start: gst::ClockTime, end: gst::ClockTime) {
+        self.boundary.on_play_range(start);
         let ok = self.playbin.seek(
             1.0,
             gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
@@ -228,9 +293,11 @@ impl Player {
         while let Some(msg) = self.bus.pop() {
             match msg.view() {
                 gst::MessageView::Eos(_) => {
-                    // Конец файла или диапазона: встаём на паузу, следующий
-                    // «Играть» начнёт с текущего места.
+                    // Конец файла или диапазона: встаём на паузу; следующий
+                    // «Играть» снимет границу `stop` и начнёт с начала файла
+                    // или проигранного диапазона.
                     self.pause();
+                    self.boundary.on_finished();
                     out.push(Event::Finished);
                 }
                 gst::MessageView::Error(e) => {
@@ -281,4 +348,43 @@ fn sample_to_frame(sample: &gst::Sample) -> Option<Frame> {
         height,
         rgba,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_after_eof_rewinds_to_zero() {
+        let mut b = PlaybackBoundary::default();
+        assert_eq!(b.take_restart_pos(), None);
+        b.on_finished();
+        assert_eq!(b.take_restart_pos(), Some(gst::ClockTime::ZERO));
+        // Повторный вызов без нового Finished ничего не перематывает.
+        assert_eq!(b.take_restart_pos(), None);
+    }
+
+    #[test]
+    fn play_after_range_finish_rewinds_to_range_start_and_clears_range() {
+        let mut b = PlaybackBoundary::default();
+        let start = gst::ClockTime::from_seconds(4);
+        b.on_play_range(start);
+        // Пока диапазон не закончился, пауза/play не перематывают.
+        assert_eq!(b.take_restart_pos(), None);
+        b.on_finished();
+        // После окончания диапазона — перезапуск с его начала со сбросом stop.
+        assert_eq!(b.take_restart_pos(), Some(start));
+        // А следующее окончание файла уже перематывает в 0.
+        b.on_finished();
+        assert_eq!(b.take_restart_pos(), Some(gst::ClockTime::ZERO));
+    }
+
+    #[test]
+    fn manual_seek_clears_finished_and_range() {
+        let mut b = PlaybackBoundary::default();
+        b.on_play_range(gst::ClockTime::from_seconds(3));
+        b.on_finished();
+        b.on_seek();
+        assert_eq!(b.take_restart_pos(), None);
+    }
 }

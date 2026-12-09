@@ -13,9 +13,12 @@ use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 
-use common::{audio_tones, decode_video_frames, inspect_mp4, make_clip, tone_label};
+use common::{
+    audio_tones, decode_audio_pcm, decode_video_frames, goertzel, inspect_mp4, make_clip,
+    tone_label,
+};
 use replay_rs::ringbuf::NS;
-use replay_rs::trim::{self, Progress, TrimMode, TrimRequest};
+use replay_rs::trim::{self, AudioMix, Progress, TrimMode, TrimRequest};
 use replay_rs::{media, player};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -45,7 +48,10 @@ fn request(input: &Path, start: f64, end: f64, mode: TrimMode) -> TrimRequest {
         end: secs(end),
         mode,
         bitrate_kbps: 1500,
+        audio_bitrate_kbps: 128,
         encoder: None,
+        mix_audio: None,
+        max_height: None,
     }
 }
 
@@ -64,7 +70,10 @@ fn probe_reports_streams_and_keyframes() {
     let clip = two_track_clip(&dir);
     let info = media::probe(&clip).unwrap();
     assert_eq!(info.audio_count(), 2);
-    assert_eq!(info.video().unwrap().media, "video/x-h264");
+    let video = info.video().unwrap();
+    assert_eq!(video.media, "video/x-h264");
+    assert_eq!(video.width, Some(320));
+    assert_eq!(video.height, Some(240));
     let d = info.duration.unwrap().nseconds() as f64 / NS as f64;
     assert!((d - 10.0).abs() < 0.1, "{d}");
     // GOP 1 с: ключевой кадр не позже 3,5 с — ровно 3 с.
@@ -320,5 +329,252 @@ fn fast_trim_of_long_clip_is_quick() {
     let streams = inspect_mp4(&out.output).unwrap();
     assert_eq!(streams.len(), 3);
     assert!((streams[0].duration_s() - 15.0).abs() < 0.1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Сведение двух дорожек при экспорте: в Fast-режиме видео ремьюксируется
+/// без перекодирования, а звук сводится в 1 дорожку с учётом громкостей.
+#[test]
+#[ignore = "нужны кодировщики H.264 и звука"]
+fn mix_audio_downmixes_two_tracks_in_fast_and_precise_modes() {
+    gst::init().unwrap();
+    let dir = temp_dir("mix");
+    let clip = two_track_clip(&dir);
+
+    for (mode, expected_start, expected_dur) in
+        [(TrimMode::Fast, 3.0, 4.2), (TrimMode::Precise, 3.5, 3.7)]
+    {
+        // Обе дорожки по 1.0 -> в единственной дорожке слышны оба тона (440 + 880).
+        let mut req = request(&clip, 3.5, 7.2, mode);
+        req.mix_audio = Some(AudioMix {
+            track1_volume: 1.0,
+            track2_volume: 1.0,
+        });
+        let out = trim::trim(&req, &Arc::new(Progress::default()))
+            .unwrap_or_else(|e| panic!("{mode:?} mix: {e:#}"));
+        assert_eq!(out.start, secs(expected_start), "{mode:?}");
+        assert_eq!(out.audio_tracks, 1, "{mode:?}");
+
+        let streams = inspect_mp4(&out.output).unwrap();
+        assert_eq!(streams.len(), 2, "{mode:?}: {streams:#?}");
+        assert!(streams[0].is_video() && streams[0].starts_with_key);
+        assert!(streams[1].is_audio());
+        let d = streams[0].duration_s();
+        assert!(
+            (d - expected_dur).abs() < 0.08,
+            "{mode:?}: видео {d:.3} с вместо {expected_dur}"
+        );
+        assert!(
+            (streams[1].first_pts - streams[0].first_pts).abs() < 50_000_000,
+            "{mode:?}: рассинхрон старта {:?}",
+            streams[1]
+        );
+        assert!(
+            (streams[1].end - streams[0].end).abs() < 80_000_000,
+            "{mode:?}: рассинхрон конца {:?} против {:?}",
+            streams[1],
+            streams[0]
+        );
+        assert_eq!(tones(&out.output), ["оба"], "{mode:?}: дорожки не свелись");
+        assert_eq!(decode_video_frames(&out.output).unwrap(), streams[0].count);
+    }
+
+    // Проверка громкостей при сведении: глушим микрофон -> слышен только 440 Гц.
+    let mut only_sys = request(&clip, 3.5, 6.0, TrimMode::Fast);
+    only_sys.mix_audio = Some(AudioMix {
+        track1_volume: 1.0,
+        track2_volume: 0.0,
+    });
+    let out_sys = trim::trim(&only_sys, &Arc::new(Progress::default())).unwrap();
+    assert_eq!(tones(&out_sys.output), ["440"]);
+
+    // Глушим системный звук -> слышен только 880 Гц.
+    let mut only_mic = request(&clip, 3.5, 6.0, TrimMode::Fast);
+    only_mic.mix_audio = Some(AudioMix {
+        track1_volume: 0.0,
+        track2_volume: 1.0,
+    });
+    let out_mic = trim::trim(&only_mic, &Arc::new(Progress::default())).unwrap();
+    assert_eq!(tones(&out_mic.output), ["880"]);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Строит 10-секундный 2-дорожечный клип (GOP 1 с), где оба тона (440 и 880 Гц)
+/// звучат ТОЛЬКО внутри окна `[window_start, window_end)`, а в остальное время — тишина.
+fn make_windowed_two_track_clip(
+    path: &Path,
+    window_start_ns: u64,
+    window_end_ns: u64,
+) -> anyhow::Result<()> {
+    use gstreamer::prelude::*;
+    use replay_rs::config::Config;
+
+    let cfg = Config {
+        fps: 30,
+        gop: 1.0,
+        bitrate: 1500,
+        ..Config::default()
+    };
+    let enc = replay_rs::encoders::resolve_quick(&cfg)
+        .ok_or_else(|| anyhow::anyhow!("нет кодировщика H.264"))?;
+    let codec = replay_rs::audio::choose_codec(replay_rs::audio::CodecPreference::Auto)
+        .codec()
+        .ok_or_else(|| anyhow::anyhow!("нет кодировщика звука"))?;
+    let parser = codec
+        .parser()
+        .map(|p| format!("{p} ! "))
+        .unwrap_or_default();
+    let seconds = 10u64;
+    let frames = seconds * 30;
+    let audio_bufs = (seconds * 48_000).div_ceil(1024);
+    let desc = format!(
+        "videotestsrc num-buffers={frames} pattern=ball ! video/x-raw,width=320,height=240,framerate=30/1 \
+         ! {conv} ! {enc} ! h264parse ! mp4mux name=mux faststart=true ! filesink name=out \
+         audiotestsrc name=a0 freq=440 num-buffers={audio_bufs} samplesperbuffer=1024 \
+         ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! audioconvert ! {aenc} ! {parser}mux. \
+         audiotestsrc name=a1 freq=880 num-buffers={audio_bufs} samplesperbuffer=1024 \
+         ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! audioconvert ! {aenc} ! {parser}mux.",
+        conv = enc.convert(),
+        enc = enc.encoder_desc(&cfg),
+        aenc = codec.encoder_desc(128),
+    );
+    let pipeline = gst::parse::launch(&desc)?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow::anyhow!("не Pipeline"))?;
+    replay_rs::platform::set_file_location(&pipeline, "out", path)?;
+
+    for name in ["a0", "a1"] {
+        let pad = pipeline.by_name(name).unwrap().static_pad("src").unwrap();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(buf) = info.buffer_mut() {
+                let pts = buf.pts().map_or(0, |t| t.nseconds());
+                if pts < window_start_ns || pts >= window_end_ns {
+                    let b = buf.make_mut();
+                    if let Ok(mut map) = b.map_writable() {
+                        map.as_mut_slice().fill(0);
+                    }
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+
+    pipeline.set_state(gst::State::Playing)?;
+    let bus = pipeline.bus().unwrap();
+    let msg = bus.timed_pop_filtered(
+        gst::ClockTime::from_seconds(120),
+        &[gst::MessageType::Eos, gst::MessageType::Error],
+    );
+    pipeline.set_state(gst::State::Null)?;
+    match msg.as_ref().map(|m| m.view()) {
+        Some(gst::MessageView::Eos(_)) => Ok(()),
+        Some(gst::MessageView::Error(e)) => anyhow::bail!("{} ({:?})", e.error(), e.debug()),
+        _ => anyhow::bail!("клип не записался за 120 с"),
+    }
+}
+
+/// Регрессия синхронизации `Fast` + `mix_audio` не с начала клипа (между ключевыми кадрами):
+/// сведённый звук должен начинаться строго с `key` (как и видео), без сдвига на `start - key`.
+#[test]
+#[ignore = "нужны кодировщики H.264 и звука"]
+fn fast_mix_audio_mid_clip_starts_strictly_at_keyframe() {
+    gst::init().unwrap();
+    let dir = temp_dir("fast-mix-sync");
+    let clip = dir.join("replay_windowed.mp4");
+    // Тон 440 + 880 Гц присутствует ТОЛЬКО в `[3.0 с, 3.7 с)` — ровно в промежутке
+    // между ключевым кадром `key = 3.0 с` и запрошенным `start = 3.7 с`.
+    make_windowed_two_track_clip(&clip, 3_000_000_000, 3_700_000_000)
+        .expect("оконный клип не записался");
+
+    let mut req = request(&clip, 3.7, 7.2, TrimMode::Fast);
+    req.mix_audio = Some(AudioMix::default());
+    let out = trim::trim(&req, &Arc::new(Progress::default())).expect("Fast + mix_audio");
+
+    assert_eq!(out.start, secs(3.0));
+    assert_eq!(out.end, secs(7.2));
+    assert_eq!(out.audio_tracks, 1);
+
+    let streams = inspect_mp4(&out.output).unwrap();
+    assert_eq!(streams.len(), 2, "{streams:#?}");
+    assert!(streams[0].is_video() && streams[0].starts_with_key);
+    assert!(streams[1].is_audio());
+    assert!(
+        (streams[0].duration_s() - 4.2).abs() < 0.08,
+        "видео {:.3} с вместо 4.2",
+        streams[0].duration_s()
+    );
+    assert!(
+        (streams[1].duration_s() - 4.2).abs() < 0.12,
+        "звук {:.3} с вместо 4.2 (возможен сдвиг на start - key)",
+        streams[1].duration_s()
+    );
+    assert!(
+        (streams[1].first_pts - streams[0].first_pts).abs() < 50_000_000,
+        "рассинхрон старта: audio={:?}, video={:?}",
+        streams[1],
+        streams[0]
+    );
+    assert!(
+        (streams[1].end - streams[0].end).abs() < 80_000_000,
+        "рассинхрон конца: audio={:?}, video={:?}",
+        streams[1],
+        streams[0]
+    );
+
+    // Проверяем содержимое сведённой дорожки по времени:
+    // в начале результата `[0.05 с, 0.60 с)` (исходные `[3.05 с, 3.60 с)`)
+    // должны звучать оба тона; в `[0.85 с, 3.50 с)` — тишина.
+    let pcms = decode_audio_pcm(&out.output).unwrap();
+    assert_eq!(pcms.len(), 1);
+    let pcm = &pcms[0];
+    let head = &pcm[(0.05 * 48_000.0) as usize..(0.60 * 48_000.0) as usize];
+    let tail = &pcm[(0.85 * 48_000.0) as usize..(3.50 * 48_000.0) as usize];
+    assert_eq!(
+        tone_label((goertzel(head, 440.0), goertzel(head, 880.0))),
+        "оба",
+        "звук из [key, start) потерялся или сдвинулся вперёд"
+    );
+    assert_eq!(
+        tone_label((goertzel(tail, 440.0), goertzel(tail, 880.0))),
+        "тишина",
+        "звук после start не совпадает с исходным (возможен сдвиг)"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Масштабирование по `max_height` в `TrimMode::Precise`: сохраняет пропорции
+/// и чётные стороны, и не увеличивает видео, если исходник уже ниже лимита.
+#[test]
+#[ignore = "нужны кодировщики H.264 и звука"]
+fn precise_trim_scales_height_preserving_aspect_and_even_size() {
+    gst::init().unwrap();
+    let dir = temp_dir("scale");
+    let clip = two_track_clip(&dir);
+
+    // 320×240 с max_height=160 -> 214×160 (чётная ширина, 320*160/240 = 213.33 -> 214).
+    let mut down = request(&clip, 1.0, 3.0, TrimMode::Precise);
+    down.output = dir.join("scaled_160.mp4");
+    down.max_height = Some(160);
+    down.bitrate_kbps = 600;
+    down.audio_bitrate_kbps = 96;
+    down.mix_audio = Some(AudioMix::default());
+    let out_down = trim::trim(&down, &Arc::new(Progress::default())).expect("масштабирование");
+    assert_eq!(out_down.audio_tracks, 1);
+    let info_down = media::probe(&out_down.output).unwrap();
+    let v_down = info_down.video().unwrap();
+    assert_eq!((v_down.width, v_down.height), (Some(214), Some(160)));
+    assert!(decode_video_frames(&out_down.output).unwrap() > 40);
+
+    // 320×240 с max_height=720 -> без апскейла (остаётся 320×240).
+    let mut keep = request(&clip, 1.0, 3.0, TrimMode::Precise);
+    keep.output = dir.join("keep_240.mp4");
+    keep.max_height = Some(720);
+    let out_keep = trim::trim(&keep, &Arc::new(Progress::default())).expect("без апскейла");
+    let info_keep = media::probe(&out_keep.output).unwrap();
+    let v_keep = info_keep.video().unwrap();
+    assert_eq!((v_keep.width, v_keep.height), (Some(320), Some(240)));
+
     std::fs::remove_dir_all(&dir).ok();
 }

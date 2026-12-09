@@ -999,7 +999,15 @@ impl App {
             return;
         };
         use crate::player_view::ViewAction;
-        match viewer.ui(ui, cfg.bitrate, encoder) {
+        let view_height = ui.available_height();
+        let action = egui::ScrollArea::vertical()
+            .id_salt("viewer_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                viewer.ui(ui, view_height, cfg.bitrate, cfg.audio.bitrate, encoder)
+            })
+            .inner;
+        match action {
             ViewAction::None => {}
             ViewAction::Close => self.viewer = None,
             ViewAction::Exported(out) => {
