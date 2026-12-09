@@ -12,7 +12,8 @@ use eframe::egui;
 
 /// Путь берём настоящий: загрузчику нужно что-то прочитать.
 fn sample_jpeg() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("replay thumb путь-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("replay thumb #1?100% путь-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("thumb.jpg");
     // Минимальный валидный JPEG 1x1.
@@ -34,10 +35,14 @@ fn sample_jpeg() -> std::path::PathBuf {
 fn file_uri_has_a_bytes_loader() {
     let path = sample_jpeg();
     let ctx = egui::Context::default();
-    egui_extras::install_image_loaders(&ctx);
+    replay_rs::platform::install_image_loaders(&ctx);
 
     // Ровно тот же URI, что строит список клипов.
     let uri = replay_rs::platform::file_uri(&path);
+    assert!(
+        uri.contains("%23") && uri.contains("%3F") && uri.contains("%25"),
+        "{uri}"
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match ctx
