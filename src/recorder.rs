@@ -73,10 +73,33 @@ impl Drop for SavingGuard<'_> {
     }
 }
 
+/// Метаданные потока, кадры которого сейчас лежат в кольцевом буфере.
+///
+/// Обновляются при сборке конвейера, а не при правке настроек или остановке
+/// захвата: если запись упала (`active == None`) или пользователь успел
+/// сменить `fps` до пересборки, кадры в буфере всё равно ремьюксируются теми
+/// кодеком и частотой, которыми были закодированы.
+#[derive(Debug, Clone, Copy)]
+struct StreamMeta {
+    codec: VideoCodec,
+    fps: u32,
+}
+
+/// Согласованный снимок для сохранения, снятый в один момент под блокировкой
+/// видеобуфера — до ожидания звука `wait_for_audio`.
+struct SaveSnapshot {
+    frames: Vec<crate::ringbuf::Frame>,
+    video_codec: VideoCodec,
+    fps: u32,
+    audio_tracks: Vec<SharedAudio>,
+}
+
 pub struct Recorder {
     /// GUI меняет настройки на ходу, поток захвата их читает.
     cfg: RwLock<Config>,
     pub ring: SharedBuffer,
+    /// Кодек и fps кадров, накопленных в `ring`.
+    stream: Mutex<StreamMeta>,
     /// Звуковые дорожки текущего конвейера, каждая со своим буфером.
     ///
     /// Состав зависит от режима звука и от того, какие источники открылись,
@@ -116,9 +139,14 @@ impl Recorder {
             Some(_) => make_tracks(&cfg, &cfg.audio.track_plan(&[])),
             None => Vec::new(),
         };
+        let stream = StreamMeta {
+            codec: VideoCodec::H264,
+            fps: cfg.fps.max(1),
+        };
         Self {
             cfg: RwLock::new(cfg),
             ring,
+            stream: Mutex::new(stream),
             audio: RwLock::new(audio),
             codec: RwLock::new(codec),
             meters: SourceMeters::default(),
@@ -165,23 +193,24 @@ impl Recorder {
     }
 
     /// Поток захвата сообщает, каким кодировщиком собран текущий конвейер.
+    ///
+    /// При сбросе (`None`) кодек уже накопленных в буфере кадров сохраняется,
+    /// чтобы попытка сохранения после остановки/сбоя ремьюксировала их верно.
     pub fn set_active_encoder(&self, spec: Option<EncoderSpec>, note: Option<String>) {
+        // Порядок блокировок: cfg → ring → stream → encoder → codec → audio.
+        let _ring = self.ring.lock().expect("кольцевой буфер отравлен");
+        if let Some(s) = &spec {
+            self.stream
+                .lock()
+                .expect("метаданные потока отравлены")
+                .codec = s.codec;
+        }
         let mut st = self
             .encoder
             .write()
             .expect("состояние кодировщика отравлено");
         st.active = spec;
         st.note = note;
-    }
-
-    /// Кодек видео в буфере: с ним кадры и ремьюксируются.
-    fn video_codec(&self) -> VideoCodec {
-        self.encoder
-            .read()
-            .expect("состояние кодировщика отравлено")
-            .active
-            .as_ref()
-            .map_or(VideoCodec::H264, |s| s.codec)
     }
 
     pub fn config(&self) -> Config {
@@ -227,10 +256,15 @@ impl Recorder {
         // Лимиты — из текущего конфига под его блокировкой: «Длина буфера»,
         // применённая между чтением настроек потоком захвата и этой заменой,
         // иначе ушла бы старым дорожкам и потерялась.
+        // Блокировка `ring` гарантирует, что `snapshot_for_save` не увидит
+        // старые видеокадры вместе с новыми звуковыми дорожками и новым fps.
         let live = self.cfg.read().expect("конфиг отравлен");
+        let _ring = self.ring.lock().expect("кольцевой буфер отравлен");
         let tracks = make_tracks(&live, &plan);
+        self.stream.lock().expect("метаданные потока отравлены").fps = cfg.fps.max(1);
         *self.codec.write().expect("кодек звука отравлен") = codec;
         *self.audio.write().expect("дорожки звука отравлены") = tracks.clone();
+        drop(_ring);
         drop(live);
         tracks
     }
@@ -376,14 +410,32 @@ impl Recorder {
         }
     }
 
+    /// Согласованно снимает видеокадры, метаданные потока (`video_codec`, `fps`)
+    /// и список звуковых дорожек под одной блокировкой кольцевого буфера.
+    ///
+    /// Пока держится блокировка `ring`, `set_active_encoder` и `prepare_audio`
+    /// ждут, поэтому кодек, `fps` и звуковые дорожки гарантированно относятся
+    /// именно к тем кадрам, что попали в срез.
+    fn snapshot_for_save(&self, seconds: f64) -> SaveSnapshot {
+        let ring = self.ring.lock().expect("кольцевой буфер отравлен");
+        let frames = ring.snapshot_last(seconds);
+        let meta = *self.stream.lock().expect("метаданные потока отравлены");
+        let audio_tracks = self.audio_tracks();
+        SaveSnapshot {
+            frames,
+            video_codec: meta.codec,
+            fps: meta.fps,
+            audio_tracks,
+        }
+    }
+
     fn save_inner(&self, cfg: &Config, seconds: f64) -> Result<SaveOutcome> {
-        // Снимок берём под мьютексом, запись на диск — уже без него.
-        let frames = self
-            .ring
-            .lock()
-            .expect("кольцевой буфер отравлен")
-            .snapshot_last(seconds);
-        if frames.is_empty() {
+        // Снимок видео, кодека, fps и списка звуковых дорожек берём атомарно
+        // под мьютексом буфера до ожидания звука: пересборка или остановка
+        // конвейера во время wait_for_audio не должны подменить кодек, fps
+        // или звуковые дорожки.
+        let snap = self.snapshot_for_save(seconds);
+        if snap.frames.is_empty() {
             log::warn!("буфер пуст — нечего сохранять");
             return Ok(SaveOutcome::BufferEmpty);
         }
@@ -394,20 +446,19 @@ impl Recorder {
         let out = saver::clip_path(&cfg.output, &stamp);
 
         // Звук режем по границам видеоклипа: часы у всех дорожек общие.
-        // Каждую дорожку — из её собственного буфера.
-        // Список дорожек — один раз вместе со срезом видео: пересборка во
-        // время ожидания подменила бы их дорожками нового конвейера с
-        // другой шкалой времени.
-        let audio_tracks = self.audio_tracks();
-        self.wait_for_audio(&audio_tracks, frames[frames.len() - 1].pts);
-        let snapshots: Vec<(TrackKind, Vec<crate::ringbuf::Frame>, Option<String>)> = audio_tracks
+        // Каждую дорожку — из её собственного буфера, зафиксированного выше.
+        let first_pts = snap.frames[0].pts;
+        let last_pts = snap.frames[snap.frames.len() - 1].pts;
+        self.wait_for_audio(&snap.audio_tracks, last_pts);
+        let snapshots: Vec<(TrackKind, Vec<crate::ringbuf::Frame>, Option<String>)> = snap
+            .audio_tracks
             .iter()
             .map(|a| {
                 let f = a
                     .buffer
                     .lock()
                     .expect("звуковой буфер отравлен")
-                    .snapshot_range(frames[0].pts, frames[frames.len() - 1].pts);
+                    .snapshot_range(first_pts, last_pts);
                 let caps = a.caps.lock().expect("caps звука отравлены").clone();
                 (a.kind, f, caps)
             })
@@ -423,15 +474,18 @@ impl Recorder {
             log::warn!("звук включён, но в буферах нет кадров — сохраняю без звука");
         }
 
-        saver::write_clip_as(self.video_codec(), &frames, cfg.fps, &tracks, &out)?;
+        saver::write_clip_as(snap.video_codec, &snap.frames, snap.fps, &tracks, &out)?;
 
-        let dur = (frames[frames.len() - 1].pts - frames[0].pts) as f64 / crate::ringbuf::NS as f64;
+        let dur = (last_pts - first_pts) as f64 / crate::ringbuf::NS as f64;
         let mb = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0) as f64 / 1e6;
         log::info!(
             "сохранено: {} (~{dur:.1} с, {mb:.1} МБ, звуковых дорожек: {})",
             out.display(),
             tracks.len()
         );
+        if cfg.max_clips_gb > 0.0 {
+            saver::enforce_clips_limit(&cfg.output, cfg.max_clips_gb, &out);
+        }
         Ok(SaveOutcome::Saved(out))
     }
 }
@@ -439,6 +493,17 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoders::{EncoderSpec, VideoCodec};
+
+    fn dummy_spec(element: &str, codec: VideoCodec) -> EncoderSpec {
+        gstreamer::init().unwrap();
+        let cfg = Config {
+            encoder: crate::config::Encoder::Element(element.into()),
+            video_codec: codec,
+            ..Config::default()
+        };
+        crate::encoders::resolve_quick(&cfg).unwrap()
+    }
 
     #[test]
     fn empty_buffer_is_distinguishable_from_busy() {
@@ -468,9 +533,12 @@ mod tests {
         let mut cfg = rec.config();
         cfg.seconds = 5.0;
         cfg.output = PathBuf::from("/tmp/other");
+        cfg.max_clips_gb = 10.0;
+        cfg.audio.system_volume = 0.7;
+        cfg.audio.mic_volume = 1.4;
         assert!(
             !rec.update_config(cfg),
-            "длина буфера и папка меняются на лету"
+            "длина буфера, папка, лимит клипов и громкости меняются на лету"
         );
     }
 
@@ -508,5 +576,66 @@ mod tests {
         }
         let span = ring.stats().nanos;
         assert!(span <= 3 * crate::ringbuf::NS, "{span}");
+    }
+
+    #[test]
+    fn save_snapshot_preserves_codec_fps_and_audio_tracks_across_rebuild() {
+        let mut cfg = Config {
+            fps: 30,
+            ..Config::default()
+        };
+        cfg.audio.system = true;
+        let rec = Recorder::new(cfg.clone(), Some(AudioCodec::Aac));
+
+        // Имитируем запущенный конвейер на H.265 / 30 fps.
+        rec.set_active_encoder(Some(dummy_spec("x265enc", VideoCodec::H265)), None);
+        let orig_tracks = rec.prepare_audio(&cfg, Some(AudioCodec::Aac), &[]);
+        rec.ring
+            .lock()
+            .unwrap()
+            .add(crate::ringbuf::Frame::new(vec![1, 2, 3], 0, true));
+
+        // Пользователь поменял fps в конфиге до пересборки — буфер всё ещё 30 fps.
+        let mut next_cfg = cfg.clone();
+        next_cfg.fps = 120;
+        rec.update_config(next_cfg.clone());
+
+        let snap = rec.snapshot_for_save(10.0);
+        assert_eq!(snap.video_codec, VideoCodec::H265);
+        assert_eq!(snap.fps, 30);
+        assert_eq!(snap.audio_tracks.len(), orig_tracks.len());
+        assert!(Arc::ptr_eq(
+            &snap.audio_tracks[0].buffer,
+            &orig_tracks[0].buffer
+        ));
+
+        // После снятия снапшота конвейер пересобрался на AV1 / 120 fps с новыми дорожками.
+        rec.set_active_encoder(Some(dummy_spec("svtav1enc", VideoCodec::Av1)), None);
+        let new_tracks = rec.prepare_audio(&next_cfg, Some(AudioCodec::Opus), &[]);
+
+        // Уже снятый снапшот остался со старым кодеком, fps и старыми дорожками.
+        assert_eq!(snap.video_codec, VideoCodec::H265);
+        assert_eq!(snap.fps, 30);
+        assert!(!Arc::ptr_eq(
+            &snap.audio_tracks[0].buffer,
+            &new_tracks[0].buffer
+        ));
+    }
+
+    #[test]
+    fn clearing_active_encoder_keeps_buffered_video_codec() {
+        let rec = Recorder::new(Config::default(), None);
+        rec.set_active_encoder(Some(dummy_spec("x265enc", VideoCodec::H265)), None);
+        rec.ring
+            .lock()
+            .unwrap()
+            .add(crate::ringbuf::Frame::new(vec![1, 2, 3], 0, true));
+
+        // Захват упал или остановился — active стал None, но в буфере всё ещё H.265.
+        rec.set_active_encoder(None, None);
+        assert!(rec.encoder_status().active.is_none());
+
+        let snap = rec.snapshot_for_save(10.0);
+        assert_eq!(snap.video_codec, VideoCodec::H265);
     }
 }

@@ -71,6 +71,11 @@ fn is_own_part(name: &str) -> bool {
     name.starts_with("replay_") && name.ends_with(".mp4.part")
 }
 
+/// Наш ли это клип: `replay_*.mp4`. Чужие `.mp4` в папке трогать нельзя.
+fn is_own_clip(name: &str) -> bool {
+    name.starts_with("replay_") && name.ends_with(".mp4")
+}
+
 /// Убирает огрызки `replay_*.mp4.part`, оставшиеся от прошлого запуска.
 ///
 /// Вызывать до начала записи и экспорта: экземпляр у нас один, так что
@@ -92,6 +97,96 @@ pub fn remove_stale_parts(dir: &Path) {
             }
         }
     }
+}
+
+/// Удаляет самые старые `replay_*.mp4` (вместе с их превью), пока суммарный
+/// размер `replay_*.mp4` в `dir` превышает `max_gb` ГБ.
+///
+/// Если `max_gb <= 0.0` (или не конечное число), ничего не делает.
+/// Никогда не удаляет `keep` (только что сохранённый клип) и чужие `.mp4`.
+pub fn enforce_clips_limit(dir: &Path, max_gb: f64, keep: &Path) -> Vec<PathBuf> {
+    if !max_gb.is_finite() || max_gb <= 0.0 {
+        return Vec::new();
+    }
+    let bytes = max_gb * (1024.0 * 1024.0 * 1024.0);
+    let limit_bytes = if bytes >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        bytes.round() as u64
+    };
+    if limit_bytes == 0 {
+        return Vec::new();
+    }
+    enforce_clips_limit_bytes(dir, limit_bytes, keep)
+}
+
+/// Внутренняя реализация авторотации с точным лимитом в байтах.
+pub fn enforce_clips_limit_bytes(dir: &Path, limit_bytes: u64, keep: &Path) -> Vec<PathBuf> {
+    if limit_bytes == 0 {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let keep_canon = std::fs::canonicalize(keep).ok();
+    let is_keep = |p: &Path| {
+        if p == keep {
+            return true;
+        }
+        if let (Some(kc), Ok(pc)) = (&keep_canon, std::fs::canonicalize(p)) {
+            return *kc == pc;
+        }
+        false
+    };
+
+    let mut total: u64 = 0;
+    let mut removable: Vec<(std::time::SystemTime, PathBuf, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let own = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_own_clip);
+        if !own || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let size = meta.len();
+        total = total.saturating_add(size);
+        if !is_keep(&path) {
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            removable.push((modified, path, size));
+        }
+    }
+
+    if total <= limit_bytes {
+        return Vec::new();
+    }
+    // Сначала самые старые по времени изменения; при равном mtime — по имени.
+    removable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut removed = Vec::new();
+    for (_, path, size) in removable {
+        if total <= limit_bytes {
+            break;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                crate::thumbs::remove_thumb(&path);
+                total = total.saturating_sub(size);
+                log::info!(
+                    "авторотация: удалён старый клип {} ({:.1} МБ)",
+                    path.display(),
+                    size as f64 / 1e6
+                );
+                removed.push(path);
+            }
+            Err(e) => log::warn!("авторотация: не удалось удалить {}: {e}", path.display()),
+        }
+    }
+    removed
 }
 
 /// Ремьюксирует H.264 и любое число звуковых дорожек в один mp4.
@@ -268,6 +363,12 @@ fn watch_bus(bus: &gst::Bus, done: impl Fn() -> bool) -> BusEvent {
     BusEvent::Nothing
 }
 
+/// Вычитает базу времени с защитой от отрицательной разницы (аномальный/fallback PTS),
+/// чтобы преобразование в `u64` не оборачивалось в гигантский timestamp.
+fn relative_pts(pts: i64, base: i64) -> gst::ClockTime {
+    gst::ClockTime::from_nseconds(pts.saturating_sub(base).max(0) as u64)
+}
+
 fn push_frames(src: &gst_app::AppSrc, frames: &[Frame], fps: u32) -> Result<()> {
     let base = frames[0].pts;
     let frame_ns = NS / fps.max(1) as i64;
@@ -278,12 +379,16 @@ fn push_frames(src: &gst_app::AppSrc, frames: &[Frame], fps: u32) -> Result<()> 
             let b = gbuf
                 .get_mut()
                 .expect("буфер только что создан, ссылка одна");
-            let pts = gst::ClockTime::from_nseconds((f.pts - base) as u64);
+            let pts = relative_pts(f.pts, base);
             b.set_pts(pts);
             b.set_dts(pts);
             // Длительность — до следующего кадра, для последнего берём 1/fps.
-            let next = frames.get(i + 1).map_or(f.pts + frame_ns, |n| n.pts);
-            b.set_duration(gst::ClockTime::from_nseconds((next - f.pts).max(0) as u64));
+            let next = frames
+                .get(i + 1)
+                .map_or(f.pts.saturating_add(frame_ns), |n| n.pts);
+            b.set_duration(gst::ClockTime::from_nseconds(
+                next.saturating_sub(f.pts).max(0) as u64,
+            ));
             if !f.keyframe {
                 b.set_flags(gst::BufferFlags::DELTA_UNIT);
             }
@@ -306,12 +411,12 @@ fn push_audio(src: &gst_app::AppSrc, frames: &[Frame], base: i64) -> Result<()> 
                 .expect("буфер только что создан, ссылка одна");
             // Кадр мог начаться до начала клипа — прижимаем его к нулю,
             // иначе mp4mux получит отрицательный timestamp.
-            let pts = gst::ClockTime::from_nseconds((f.pts - base).max(0) as u64);
+            let pts = relative_pts(f.pts, base);
             b.set_pts(pts);
             b.set_dts(pts);
             if let Some(next) = frames.get(i + 1) {
                 b.set_duration(gst::ClockTime::from_nseconds(
-                    (next.pts - f.pts).max(0) as u64
+                    next.pts.saturating_sub(f.pts).max(0) as u64,
                 ));
             }
         }
@@ -347,6 +452,16 @@ fn wait_for_eos(pipeline: &gst::Pipeline) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_pts_clamps_negative_delta_to_zero() {
+        assert_eq!(relative_pts(1_000, 1_500), gst::ClockTime::ZERO);
+        assert_eq!(relative_pts(i64::MIN, 100), gst::ClockTime::ZERO);
+        assert_eq!(
+            relative_pts(2_500, 1_000),
+            gst::ClockTime::from_nseconds(1_500)
+        );
+    }
 
     #[test]
     fn clip_path_avoids_collisions() {
@@ -393,5 +508,61 @@ mod tests {
     fn empty_frames_rejected() {
         let e = write_clip(&[], 60, Path::new("/tmp/none.mp4")).unwrap_err();
         assert!(e.to_string().contains("буфер пуст"), "{e}");
+    }
+
+    #[test]
+    fn clips_limit_removes_oldest_and_thumbs_keeps_newest_and_foreign() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!("replay-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mk = |name: &str, bytes: usize, age_secs: u64| {
+            let p = dir.join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            std::io::Write::write_all(&mut &f, &vec![0xAA; bytes]).unwrap();
+            f.set_modified(base + Duration::from_secs(age_secs))
+                .unwrap();
+            p
+        };
+
+        // 3 своих клипа по 400 Б (итого 1200 Б) + чужой mp4 на 5000 Б.
+        let oldest = mk("replay_2026-01-01_00-00-01.mp4", 400, 10);
+        let middle = mk("replay_2026-01-01_00-00-02.mp4", 400, 20);
+        let newest = mk("replay_2026-01-01_00-00-03.mp4", 400, 30);
+        let foreign = mk("movie.mp4", 5000, 1);
+
+        // Кладём фейковое превью для самого старого клипа — оно должно удалиться.
+        let old_thumb = crate::thumbs::thumb_path(&oldest);
+        if let Some(parent) = old_thumb.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&old_thumb, b"\xFF\xD8\xFF\xD9").unwrap();
+
+        // При лимите 0.0 ничего не удаляется.
+        assert!(enforce_clips_limit(&dir, 0.0, &newest).is_empty());
+        assert!(oldest.exists());
+
+        // При лимите 900 Б удаляется только самый старый (1200 -> 800 <= 900).
+        let removed = enforce_clips_limit_bytes(&dir, 900, &newest);
+        assert_eq!(removed, vec![oldest.clone()]);
+        assert!(!oldest.exists(), "самый старый клип должен быть удалён");
+        assert!(!old_thumb.exists(), "превью удалённого клипа осталось");
+        assert!(middle.exists(), "средний клип не должен был удалиться");
+        assert!(newest.exists(), "только что сохранённый клип удалён");
+        assert!(foreign.exists(), "чужой .mp4 удалён");
+
+        // Даже если лимит меньше самого `keep`, `keep` никогда не удаляется.
+        let removed2 = enforce_clips_limit_bytes(&dir, 100, &newest);
+        assert_eq!(removed2, vec![middle.clone()]);
+        assert!(!middle.exists());
+        assert!(
+            newest.exists(),
+            "только что сохранённый файл нельзя удалять"
+        );
+        assert!(foreign.exists(), "чужой .mp4 нельзя удалять");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
