@@ -158,6 +158,7 @@ fn build_config(args: &Args) -> Result<Config> {
     if let Some(v) = &args.output {
         cfg.output = v.clone();
     }
+    cfg.sanitize();
     Ok(cfg)
 }
 
@@ -258,28 +259,6 @@ fn main() -> Result<()> {
         std::process::id()
     );
 
-    // Уведомление после сохранения — по настройке, проверяемой в момент
-    // сохранения. Weak: подписка живёт в самом Recorder.
-    let weak = Arc::downgrade(&rec);
-    rec.on_saved(move |r| {
-        let Some(rec) = weak.upgrade() else { return };
-        if !rec.config().overlay.notify_on_save {
-            return;
-        }
-        match &r.result {
-            Ok(p) => notify(
-                "Клип сохранён",
-                &p.file_name().unwrap_or_default().to_string_lossy(),
-            ),
-            Err(e) => notify("Клип не сохранён", e),
-        }
-    });
-    // Оверлей сам следит за настройками: выключенный — спит.
-    let overlay = Arc::new(replay_rs::overlay::Overlay::spawn(
-        rec.clone(),
-        service.clone(),
-    ));
-
     let shortcuts = Arc::new(shortcuts::Shortcuts::spawn(rec.clone()));
     #[cfg(target_os = "linux")]
     install_signal_handlers(&rec, &shortcuts, &service)?;
@@ -290,15 +269,59 @@ fn main() -> Result<()> {
         shortcuts.state().summary()
     );
 
-    // Handle держим до конца main: с его смертью иконка пропадает.
+    // Дескриптор трея держим до конца main: с его смертью иконка пропадает.
     #[cfg(target_os = "linux")]
-    let _tray = match tray::spawn(rec.clone()) {
-        Ok(h) => Some(h),
+    let tray = match tray::spawn(rec.clone()) {
+        Ok(h) => Some(Arc::new(h)),
         Err(e) => {
             log::warn!("трей недоступен: {e:#}");
             None
         }
     };
+
+    // Уведомление и обновление трея после сохранения — по настройке,
+    // проверяемой в момент сохранения. Weak: подписка живёт в самом Recorder.
+    let weak = Arc::downgrade(&rec);
+    #[cfg(target_os = "linux")]
+    let tray_hook = tray.as_ref().map(Arc::downgrade);
+    #[cfg(windows)]
+    let shortcuts_hook = Arc::downgrade(&shortcuts);
+    rec.on_saved(move |r| {
+        let Some(rec) = weak.upgrade() else { return };
+        #[cfg(target_os = "linux")]
+        if let Some(t) = tray_hook.as_ref().and_then(|w| w.upgrade()) {
+            t.refresh();
+        }
+        if !rec.config().overlay.notify_on_save {
+            return;
+        }
+        let (title, body, is_error) = match &r.result {
+            Ok(p) => (
+                "Клип сохранён",
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                false,
+            ),
+            Err(e) => ("Клип не сохранён", e.clone(), true),
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let _ = is_error;
+            notify(title, &body);
+        }
+        #[cfg(windows)]
+        if let Some(s) = shortcuts_hook.upgrade() {
+            s.notify_balloon(title, &body, is_error);
+        }
+    });
+    // Оверлей сам следит за настройками: выключенный — спит.
+    let overlay = Arc::new(replay_rs::overlay::Overlay::spawn(
+        rec.clone(),
+        service.clone(),
+    ));
+
     if args.run_for > 0.0 {
         let secs = args.run_for;
         std::thread::spawn(move || {
@@ -316,12 +339,16 @@ fn main() -> Result<()> {
             service.clone(),
             shortcuts.clone(),
             overlay.clone(),
+            #[cfg(target_os = "linux")]
+            tray.clone(),
         )
     };
 
     service.request_stop();
     drop(service);
     drop(shortcuts);
+    #[cfg(target_os = "linux")]
+    drop(tray);
     #[cfg(target_os = "linux")]
     let _ = std::fs::remove_file(instance::pidfile());
     result
@@ -349,6 +376,7 @@ fn run_gui(
     service: Arc<CaptureService>,
     shortcuts: Arc<shortcuts::Shortcuts>,
     overlay: Arc<replay_rs::overlay::Overlay>,
+    #[cfg(target_os = "linux")] tray: Option<Arc<tray::Tray>>,
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     let background_shortcuts = shortcuts.clone();
@@ -372,7 +400,13 @@ fn run_gui(
         options,
         Box::new(move |cc| {
             Ok(Box::new(replay_rs::gui::App::new(
-                cc, rec, service, shortcuts, overlay,
+                cc,
+                rec,
+                service,
+                shortcuts,
+                overlay,
+                #[cfg(target_os = "linux")]
+                tray,
             )))
         }),
     )

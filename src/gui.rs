@@ -16,10 +16,35 @@ use crate::thumbs;
 
 /// Как часто обновляем статус буфера.
 const TICK: Duration = Duration::from_millis(500);
+/// Чаще перерисовываемся на вкладке «Звук», чтобы VU-метр двигался плавно.
+const VU_TICK: Duration = Duration::from_millis(150);
 /// Сколько держим сообщение об успехе/ошибке.
 const TOAST_LIFETIME: Duration = Duration::from_secs(6);
 /// Как часто перечитываем папку: клип мог сохраниться по хоткею, мимо GUI.
 const RESCAN_EVERY: Duration = Duration::from_secs(2);
+
+/// Вкладки левой панели настроек.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsTab {
+    #[default]
+    Record,
+    Audio,
+    Overlay,
+    Hotkey,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 4] = [Self::Record, Self::Audio, Self::Overlay, Self::Hotkey];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Record => "Запись",
+            Self::Audio => "Звук",
+            Self::Overlay => "Оверлей",
+            Self::Hotkey => "Хоткей",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct Clip {
@@ -29,10 +54,12 @@ struct Clip {
     thumb: Option<PathBuf>,
 }
 
-/// Результаты фоновых задач (сохранение, превью).
+/// Результаты фоновых задач (сохранение, превью, сканирование папки, устройства звука).
 enum Msg {
     Saved(anyhow::Result<SaveOutcome>),
     Thumb { clip: PathBuf, thumb: PathBuf },
+    Scanned { dir: PathBuf, clips: Vec<Clip> },
+    AudioDevices(crate::audio::AudioDevices),
 }
 
 pub struct App {
@@ -41,7 +68,19 @@ pub struct App {
     shortcuts: Arc<Shortcuts>,
     /// Редактируемая копия; применяется кнопкой.
     draft: Config,
+    /// Активная вкладка панели настроек.
+    settings_tab: SettingsTab,
+    /// Найденные в системе аудиоустройства (сканируются в фоновом потоке).
+    audio_devices: crate::audio::AudioDevices,
+    /// Идёт фоновое перечисление аудиоустройств.
+    audio_devices_scanning: bool,
     clips: Vec<Clip>,
+    /// Строка фильтрации клипов по имени файла.
+    clip_filter: String,
+    /// Активное переименование клипа: `(текущий путь, черновик нового имени)`.
+    renaming: Option<(PathBuf, String)>,
+    /// Один раз перевести фокус в поле переименования сразу после нажатия кнопки.
+    rename_focus: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     toast: Option<(String, bool, Instant)>,
@@ -50,12 +89,23 @@ pub struct App {
     saving: bool,
     /// Превью уже считаются или не собрались — второй раз не запускаем.
     thumb_known: HashSet<PathBuf>,
+    /// Фиксированный пул воркеров для генерации превью.
+    thumb_pool: Option<thumbs::ThumbPool>,
     last_scan: Instant,
+    /// Фоновый поток уже сканирует папку клипов.
+    scan_in_flight: bool,
+    /// Поступил новый запрос на пересканирование, пока текущее ещё не завершилось.
+    rescan_queued: bool,
     /// Открытый просмотр клипа. Пока он есть, плеер декодирует; закрыли —
     /// конвейер плеера освобождается.
     viewer: Option<crate::player_view::PlayerView>,
     /// Поток оверлея: состояние для настроек и пробуждение по «Применить».
     overlay: Option<Arc<crate::overlay::Overlay>>,
+    /// Дескриптор иконки в трее Linux — для обновления подсказки и меню.
+    #[cfg(target_os = "linux")]
+    tray: Option<Arc<crate::tray::Tray>>,
+    /// Окно невысокое: шапка ужимается, чтобы оставить место содержимому.
+    compact: bool,
 }
 
 impl App {
@@ -65,101 +115,140 @@ impl App {
         service: Arc<CaptureService>,
         shortcuts: Arc<Shortcuts>,
         overlay: Arc<crate::overlay::Overlay>,
+        #[cfg(target_os = "linux")] tray: Option<Arc<crate::tray::Tray>>,
     ) -> Self {
-        egui_extras::install_image_loaders(&cc.egui_ctx);
+        crate::platform::install_image_loaders(&cc.egui_ctx);
         configure_style(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
+        let thumb_tx = std::sync::Mutex::new(tx.clone());
+        let repaint = cc.egui_ctx.clone();
+        let thumb_pool = thumbs::ThumbPool::new(thumbs::THUMB_WORKERS, move |clip, thumb| {
+            if let Ok(tx) = thumb_tx.lock() {
+                let _ = tx.send(Msg::Thumb { clip, thumb });
+            }
+            repaint.request_repaint();
+        });
         let draft = rec.config();
         let mut app = Self {
             rec,
             service,
             shortcuts,
             draft,
+            settings_tab: SettingsTab::Record,
+            audio_devices: crate::audio::AudioDevices::default(),
+            audio_devices_scanning: false,
             clips: Vec::new(),
+            clip_filter: String::new(),
+            renaming: None,
+            rename_focus: false,
             tx,
             rx,
             toast: None,
             pending_delete: None,
             saving: false,
             thumb_known: HashSet::new(),
+            thumb_pool: Some(thumb_pool),
             last_scan: Instant::now(),
+            scan_in_flight: false,
+            rescan_queued: false,
             viewer: None,
             overlay: Some(overlay),
+            #[cfg(target_os = "linux")]
+            tray,
+            compact: false,
         };
-        app.refresh_clips();
+        app.start_scan(Some(cc.egui_ctx.clone()));
+        app.start_audio_device_scan(Some(cc.egui_ctx.clone()));
         app
     }
 
-    /// Перечитывает папку клипов и догоняет недостающие превью в фоне.
-    fn refresh_clips(&mut self) {
+    /// Перечисляет аудиоустройства в фоновом потоке, чтобы не блокировать GUI.
+    fn start_audio_device_scan(&mut self, ctx: Option<egui::Context>) {
+        if self.audio_devices_scanning {
+            return;
+        }
+        self.audio_devices_scanning = true;
+        let tx = self.tx.clone();
+        let spawn = std::thread::Builder::new()
+            .name("audio-devices".into())
+            .spawn(move || {
+                let devices = crate::audio::enumerate_devices();
+                let _ = tx.send(Msg::AudioDevices(devices));
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+            });
+        if let Err(e) = spawn {
+            log::warn!("не удалось запустить поток поиска аудиоустройств: {e}");
+            self.audio_devices_scanning = false;
+        }
+    }
+
+    /// Запускает сканирование папки клипов в фоновом потоке, чтобы чтение
+    /// диска и `metadata` не тормозили рендер GUI.
+    fn start_scan(&mut self, ctx: Option<egui::Context>) {
+        if self.scan_in_flight {
+            self.rescan_queued = true;
+            return;
+        }
+        self.scan_in_flight = true;
+        self.last_scan = Instant::now();
         let dir = self.rec.config().output;
-        let mut clips: Vec<Clip> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
-            .filter_map(|e| {
-                let meta = e.metadata().ok()?;
-                let path = e.path();
-                let thumb = thumbs::thumb_path(&path);
-                Some(Clip {
-                    thumb: thumb.exists().then_some(thumb),
-                    path,
-                    size: meta.len(),
-                    modified: meta.modified().ok()?,
-                })
-            })
-            .collect();
-        // Свежие сверху.
-        clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
+        let tx = self.tx.clone();
+        let spawn = std::thread::Builder::new()
+            .name("clips-scan".into())
+            .spawn(move || {
+                let clips = scan_clips_dir(&dir);
+                let _ = tx.send(Msg::Scanned { dir, clips });
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+            });
+        if let Err(e) = spawn {
+            log::warn!("не удалось запустить поток сканирования папки: {e}");
+            self.scan_in_flight = false;
+        }
+    }
+
+    /// Применяет список клипов, пришедший из фонового сканирования, и
+    /// догоняет недостающие превью.
+    fn apply_scanned_clips(&mut self, dir: PathBuf, clips: Vec<Clip>) {
+        self.scan_in_flight = false;
+        self.last_scan = Instant::now();
+        // Пока поток читал старую папку, пользователь мог переключиться на другую.
+        if dir != self.rec.config().output {
+            return;
+        }
+        let present: HashSet<&PathBuf> = clips.iter().map(|c| &c.path).collect();
+        self.thumb_known.retain(|p| present.contains(p));
+        if let Some((renaming_path, _)) = &self.renaming {
+            if !present.contains(renaming_path) {
+                self.renaming = None;
+            }
+        }
 
         for clip in clips.iter().filter(|c| c.thumb.is_none()) {
             // Один заход на клип: иначе пересканирование каждые 2 с плодило бы
-            // потоки для клипа, превью которого не собирается в принципе.
+            // задачи для клипа, превью которого не собирается в принципе.
             if !self.thumb_known.insert(clip.path.clone()) {
                 continue;
             }
-            let path = clip.path.clone();
-            let tx = self.tx.clone();
-            // Декодирование кадра не должно морозить кадр GUI.
-            std::thread::spawn(move || match thumbs::ensure_thumb(&path) {
-                Ok(thumb) => {
-                    let _ = tx.send(Msg::Thumb { clip: path, thumb });
-                }
-                Err(e) => log::warn!("превью для {} не собралось: {e:#}", path.display()),
-            });
+            if let Some(pool) = &self.thumb_pool {
+                pool.submit(clip.path.clone());
+            }
         }
         self.clips = clips;
-        self.last_scan = Instant::now();
     }
 
     /// Папка могла измениться мимо GUI — клип сохранён хоткеем или удалён извне.
-    fn rescan_if_stale(&mut self) {
-        if self.last_scan.elapsed() < RESCAN_EVERY {
+    fn rescan_if_stale(&mut self, ctx: &egui::Context) {
+        if self.scan_in_flight || self.last_scan.elapsed() < RESCAN_EVERY {
             return;
         }
-        let dir = self.rec.config().output;
-        let current: Vec<(PathBuf, u64)> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
-            .filter_map(|e| Some((e.path(), e.metadata().ok()?.len())))
-            .collect();
-        let known: Vec<(PathBuf, u64)> = self
-            .clips
-            .iter()
-            .map(|c| (c.path.clone(), c.size))
-            .collect();
-        let changed = current.len() != known.len() || !current.iter().all(|x| known.contains(x));
-        if changed {
-            self.refresh_clips();
-        } else {
-            self.last_scan = Instant::now();
-        }
+        self.start_scan(Some(ctx.clone()));
     }
 
-    fn drain_messages(&mut self) {
+    fn drain_messages(&mut self, ctx: &egui::Context) {
         let mut refresh = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -184,10 +273,18 @@ impl App {
                         c.thumb = Some(thumb);
                     }
                 }
+                Msg::Scanned { dir, clips } => {
+                    self.apply_scanned_clips(dir, clips);
+                }
+                Msg::AudioDevices(devices) => {
+                    self.audio_devices = devices;
+                    self.audio_devices_scanning = false;
+                }
             }
         }
-        if refresh {
-            self.refresh_clips();
+        if (refresh || self.rescan_queued) && !self.scan_in_flight {
+            self.rescan_queued = false;
+            self.start_scan(Some(ctx.clone()));
         }
     }
 
@@ -210,13 +307,22 @@ impl App {
         });
     }
 
-    fn apply_settings(&mut self) {
+    fn apply_settings(&mut self, ctx: Option<egui::Context>) {
+        self.draft.sanitize();
+        let prev = self.rec.config();
+        let volumes_changed = prev.volumes_changed(&self.draft);
         let needs_restart = self.rec.update_config(self.draft.clone());
         if needs_restart {
             self.service.restart();
+        } else if volumes_changed {
+            self.service.update_volume();
         }
         if let Some(o) = &self.overlay {
             o.wake();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(t) = &self.tray {
+            t.refresh();
         }
         if let Err(e) = self.draft.store() {
             self.toast(
@@ -227,23 +333,99 @@ impl App {
         }
         if needs_restart {
             self.toast("настройки применены, конвейер пересобирается".into(), false);
+        } else if volumes_changed {
+            self.toast("громкость применена без перезапуска записи".into(), false);
         } else {
             self.toast("настройки применены".into(), false);
         }
-        self.refresh_clips();
+        self.start_scan(ctx);
     }
 
-    fn delete_clip(&mut self, path: &PathBuf) {
+    fn start_rename(&mut self, path: PathBuf) {
+        let stem = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        self.renaming = Some((path, stem));
+        self.rename_focus = true;
+    }
+
+    fn rename_clip(&mut self, old_path: &PathBuf, raw_name: &str) {
+        let new_path = match validate_rename_target(old_path, raw_name) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.toast(format!("нельзя переименовать: {msg}"), true);
+                return;
+            }
+        };
+        if new_path == *old_path {
+            self.renaming = None;
+            return;
+        }
+        // Путь старого превью вычисляем до rename, чтобы canonical_key совпал
+        // с исходным файлом.
+        let old_thumb = thumbs::thumb_path(old_path);
+        match std::fs::rename(old_path, &new_path) {
+            Ok(()) => {
+                let moved_thumb = thumbs::move_thumb_from(&old_thumb, &new_path);
+                self.thumb_known.remove(old_path);
+                if moved_thumb.is_none() && self.thumb_known.insert(new_path.clone()) {
+                    if let Some(pool) = &self.thumb_pool {
+                        pool.submit(new_path.clone());
+                    }
+                }
+                if let Some(c) = self.clips.iter_mut().find(|c| &c.path == old_path) {
+                    c.path = new_path.clone();
+                    c.thumb = moved_thumb;
+                }
+                if self.pending_delete.as_ref() == Some(old_path) {
+                    self.pending_delete = Some(new_path.clone());
+                }
+                self.renaming = None;
+                self.toast(format!("переименовано: {}", file_name(&new_path)), false);
+            }
+            Err(e) => self.toast(format!("не удалось переименовать: {e}"), true),
+        }
+    }
+
+    fn delete_clip(&mut self, path: &PathBuf, ctx: Option<egui::Context>) {
         match std::fs::remove_file(path) {
             Ok(()) => {
                 thumbs::remove_thumb(path);
                 self.thumb_known.remove(path);
+                if self.renaming.as_ref().is_some_and(|(p, _)| p == path) {
+                    self.renaming = None;
+                }
+                self.clips.retain(|c| &c.path != path);
                 self.toast(format!("удалён: {}", file_name(path)), false);
-                self.refresh_clips();
+                self.start_scan(ctx);
             }
             Err(e) => self.toast(format!("не удалось удалить: {e}"), true),
         }
     }
+}
+
+/// Сканирует папку клипов и сортирует `.mp4` по времени изменения (новые сверху).
+fn scan_clips_dir(dir: &std::path::Path) -> Vec<Clip> {
+    let mut clips: Vec<Clip> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            let path = e.path();
+            Some(Clip {
+                thumb: thumbs::existing_thumb(&path),
+                path,
+                size: meta.len(),
+                modified: meta.modified().ok()?,
+            })
+        })
+        .collect();
+    clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
+    clips
 }
 
 impl eframe::App for App {
@@ -256,20 +438,31 @@ impl App {
     /// Всё окно. Вынесено из `eframe::App::ui`, чтобы раскладку можно было
     /// проверять в тестах без настоящего окна и `eframe::Frame`.
     fn draw(&mut self, ui: &mut egui::Ui) {
-        self.drain_messages();
-        self.rescan_if_stale();
+        let ctx = ui.ctx().clone();
+        self.drain_messages(&ctx);
+        self.rescan_if_stale(&ctx);
         #[cfg(target_os = "linux")]
-        self.minimize_instead_of_closing(ui.ctx());
+        self.minimize_instead_of_closing(&ctx);
         #[cfg(windows)]
         if self.shortcuts.should_quit() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // Статус буфера живой, поэтому перерисовываемся по таймеру.
-        let ctx = ui.ctx().clone();
-        ctx.request_repaint_after(TICK);
+        // Статус буфера живой, поэтому перерисовываемся по таймеру. На вкладке
+        // «Звук» при активном захвате аудио чаще, чтобы VU-метр был плавным.
+        let repaint_every =
+            if self.settings_tab == SettingsTab::Audio && self.rec.config().audio.any_enabled() {
+                VU_TICK
+            } else {
+                TICK
+            };
+        ctx.request_repaint_after(repaint_every);
 
+        // Невысокое окно — не развёрнутое на весь экран ноутбука: шапка
+        // становится плотнее, и библиотеке с плеером остаётся место.
+        self.compact = ui.max_rect().height() < COMPACT_HEIGHT;
+        let margin = if self.compact { 12 } else { 20 };
         egui::Panel::top("status")
-            .frame(egui::Frame::new().fill(SURFACE).inner_margin(20))
+            .frame(egui::Frame::new().fill(SURFACE).inner_margin(margin))
             .show(ui, |ui| self.status_bar(ui));
         // Ширина фиксирована: несжимаемая панель egui подстраивается под самую
         // широкую строку содержимого. Длинная ошибка портала в ряду хоткея
@@ -278,8 +471,16 @@ impl App {
             .exact_size(SETTINGS_WIDTH)
             .frame(egui::Frame::new().fill(SURFACE).inner_margin(18))
             .show(ui, |ui| {
+                self.settings_header(ui);
+                // Закреплённый футер вне ScrollArea: кнопки «Применить» / «Отменить»
+                // и статус несохранённых изменений всегда на виду при прокрутке.
+                egui::Panel::bottom("settings_footer")
+                    .frame(egui::Frame::NONE)
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.settings_footer(ui));
                 egui::ScrollArea::vertical()
                     .id_salt("settings_scroll")
+                    .auto_shrink([false, false])
                     .show(ui, |ui| self.settings_panel(ui));
             });
         egui::CentralPanel::default()
@@ -314,10 +515,17 @@ impl App {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let stats = self.rec.stats();
         let cfg = self.rec.config();
+        let compact = self.compact;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(egui::RichText::new("replay-rs").size(26.0).strong());
-                ui.weak("Сохраняйте моменты, которые уже случились");
+                ui.label(
+                    egui::RichText::new("replay-rs")
+                        .size(if compact { 20.0 } else { 26.0 })
+                        .strong(),
+                );
+                if !compact {
+                    ui.weak("Сохраняйте моменты, которые уже случились");
+                }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.saving {
@@ -327,27 +535,28 @@ impl App {
                 };
                 let btn = egui::Button::new(egui::RichText::new(label).strong().color(BACKGROUND))
                     .fill(ACCENT)
-                    .min_size([174.0, 42.0].into());
+                    .min_size([174.0, if compact { 34.0 } else { 42.0 }].into());
                 if ui.add_enabled(!self.saving, btn).clicked() {
                     self.trigger_save();
                 }
             });
         });
-        ui.add_space(16.0);
+        ui.add_space(if compact { 8.0 } else { 16.0 });
         ui.horizontal_wrapped(|ui| {
             let (label, color) = match self.service.state() {
-                CaptureState::Running => ("● Запись идёт", ACCENT),
+                CaptureState::Running => ("Запись идёт", ACCENT),
                 CaptureState::WaitingForPortal => (
                     if cfg!(windows) {
-                        "● Запуск захвата"
+                        "Запуск захвата"
                     } else {
-                        "● Выберите экран"
+                        "Выберите экран"
                     },
                     WARNING,
                 ),
-                CaptureState::Stopped => ("● Остановлено", MUTED),
-                CaptureState::Failed(_) => ("● Ошибка записи", DANGER),
+                CaptureState::Stopped => ("Остановлено", MUTED),
+                CaptureState::Failed(_) => ("Ошибка записи", DANGER),
             };
+            status_dot(ui, color);
             ui.colored_label(color, label);
             ui.separator();
             let fill = if cfg.seconds > 0.0 {
@@ -385,20 +594,21 @@ impl App {
                         .join("\n"),
                 );
             }
+            // В той же строке, а не отдельной: отдельная съедала высоту окна.
+            if let Some(spec) = self.rec.encoder_status().active {
+                ui.separator();
+                ui.weak(format!(
+                    "{} · {}",
+                    spec.codec.label(),
+                    if spec.hardware {
+                        spec.backend.label()
+                    } else {
+                        "программно"
+                    }
+                ))
+                .on_hover_text(spec.label());
+            }
         });
-
-        if let Some(spec) = self.rec.encoder_status().active {
-            ui.weak(format!(
-                "{} · {}",
-                spec.codec.label(),
-                if spec.hardware {
-                    spec.backend.label()
-                } else {
-                    "программно"
-                }
-            ))
-            .on_hover_text(spec.label());
-        }
 
         if let CaptureState::Failed(err) = self.service.state() {
             ui.colored_label(egui::Color32::from_rgb(220, 100, 100), err);
@@ -418,77 +628,50 @@ impl App {
         ui.add_space(6.0);
     }
 
-    fn settings_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
+    /// Заголовок и компактная панель вкладок, закреплённые над прокруткой настроек.
+    fn settings_header(&mut self, ui: &mut egui::Ui) {
         ui.heading("Параметры записи");
-        ui.weak("Настройте свой следующий реплей");
-        section_title(ui, "Буфер");
-        ui.add_space(8.0);
-
-        ui.label("Длина буфера");
-        ui.add(egui::Slider::new(&mut self.draft.seconds, 5.0..=300.0).suffix(" с"));
-        ui.label("Сохранять последние");
-        ui.add(egui::Slider::new(&mut self.draft.save_seconds, 5.0..=300.0).suffix(" с"));
-        ui.label("Лимит памяти");
-        ui.add(egui::Slider::new(&mut self.draft.max_mb, 50..=4096).suffix(" МиБ"));
-
-        ui.add_space(10.0);
-        ui.separator();
-        section_title(ui, "Качество видео");
-        ui.label(
-            egui::RichText::new("Изменения перезапустят запись")
-                .small()
-                .weak(),
-        );
-        #[cfg(windows)]
-        {
-            ui.label("Монитор (-1 — основной)");
-            ui.add(egui::DragValue::new(&mut self.draft.monitor).range(-1..=64));
+        if !self.compact {
+            ui.weak("Настройте свой следующий реплей");
         }
-        self.encoder_section(ui);
-        ui.label("Битрейт");
-        ui.add(egui::Slider::new(&mut self.draft.bitrate, 1000..=100_000).suffix(" кбит/с"));
-        ui.label("Кадров в секунду");
-        ui.add(egui::Slider::new(&mut self.draft.fps, 24..=144));
-        ui.label("Интервал ключевых кадров");
-        ui.add(egui::Slider::new(&mut self.draft.gop, 0.5..=5.0).suffix(" с"));
-
-        ui.add_space(10.0);
+        ui.add_space(6.0);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
+            ui.horizontal_wrapped(|ui| {
+                for tab in SettingsTab::ALL {
+                    let selected = self.settings_tab == tab;
+                    let text = egui::RichText::new(tab.label()).size(13.0);
+                    let resp = ui.selectable_label(selected, text);
+                    if resp.clicked() {
+                        self.settings_tab = tab;
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
         ui.separator();
-        section_title(ui, "Звук");
-        self.audio_section(ui);
+    }
 
-        ui.add_space(10.0);
+    /// Закреплённый нижний блок панели настроек: кнопки применения и индикатор изменений.
+    fn settings_footer(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
         ui.separator();
-        section_title(ui, "Оверлей и уведомления");
-        self.overlay_section(ui);
-
-        ui.add_space(10.0);
-        ui.separator();
-        self.shortcut_section(ui);
-
-        ui.add_space(10.0);
-        ui.separator();
-        ui.label("Папка для клипов");
-        let mut dir = self.draft.output.to_string_lossy().to_string();
-        if ui.text_edit_singleline(&mut dir).changed() {
-            self.draft.output = PathBuf::from(dir);
-        }
-        if ui.button("Открыть папку").clicked() {
-            crate::platform::open_or_warn(&self.draft.output);
-        }
-
-        ui.add_space(12.0);
+        ui.add_space(6.0);
         let dirty = self.draft != self.rec.config();
+        let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    dirty,
-                    egui::Button::new("Применить").min_size([130.0, 34.0].into()),
-                )
-                .clicked()
-            {
-                self.apply_settings();
+            let mut apply = egui::Button::new(if dirty {
+                egui::RichText::new("Применить").strong().color(BACKGROUND)
+            } else {
+                egui::RichText::new("Применить")
+            })
+            .min_size([130.0, 34.0].into());
+            if dirty {
+                apply = apply.fill(ACCENT);
+            }
+            if ui.add_enabled(dirty, apply).clicked() {
+                self.apply_settings(Some(ctx));
             }
             if ui
                 .add_enabled(dirty, egui::Button::new("Отменить"))
@@ -506,6 +689,91 @@ impl App {
         }
     }
 
+    fn settings_panel(&mut self, ui: &mut egui::Ui) {
+        match self.settings_tab {
+            SettingsTab::Record => self.record_section(ui),
+            SettingsTab::Audio => {
+                section_title(ui, "Звук");
+                self.audio_section(ui);
+            }
+            SettingsTab::Overlay => {
+                section_title(ui, "Оверлей и уведомления");
+                self.overlay_section(ui);
+            }
+            SettingsTab::Hotkey => {
+                ui.add_space(6.0);
+                self.shortcut_section(ui);
+            }
+        }
+        ui.add_space(8.0);
+    }
+
+    fn record_section(&mut self, ui: &mut egui::Ui) {
+        section_title(ui, "Буфер");
+        ui.label("Длина буфера");
+        ui.add(egui::Slider::new(&mut self.draft.seconds, 5.0..=300.0).suffix(" с"));
+        let max_save = clamp_save_seconds(&mut self.draft);
+        ui.label("Сохранять последние");
+        ui.add(egui::Slider::new(&mut self.draft.save_seconds, 5.0..=max_save).suffix(" с"));
+
+        ui.add_space(8.0);
+        ui.separator();
+        section_title(ui, "Качество видео");
+        ui.label(
+            egui::RichText::new("Изменения перезапустят запись")
+                .small()
+                .weak(),
+        );
+        #[cfg(windows)]
+        {
+            ui.label("Монитор (-1 — основной)");
+            ui.add(egui::DragValue::new(&mut self.draft.monitor).range(-1..=64));
+        }
+        self.encoder_section(ui);
+        ui.label("Битрейт");
+        ui.add(egui::Slider::new(&mut self.draft.bitrate, 1000..=100_000).suffix(" кбит/с"));
+        ui.label("Кадров в секунду");
+        ui.add(egui::Slider::new(&mut self.draft.fps, 24..=144));
+
+        ui.add_space(8.0);
+        ui.separator();
+        section_title(ui, "Хранение");
+        ui.label("Папка для клипов");
+        let mut dir = self.draft.output.to_string_lossy().to_string();
+        if ui.text_edit_singleline(&mut dir).changed() {
+            self.draft.output = PathBuf::from(dir);
+        }
+        if ui.button("Открыть папку").clicked() {
+            crate::platform::open_or_warn(&self.draft.output);
+        }
+        ui.add_space(4.0);
+        ui.label("Лимит папки клипов");
+        ui.add(
+            egui::Slider::new(&mut self.draft.max_clips_gb, 0.0..=500.0)
+                .step_by(0.5)
+                .suffix(" ГБ"),
+        );
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("0 = без лимита · удаляются самые старые replay_*.mp4")
+                    .small()
+                    .weak(),
+            )
+            .wrap(),
+        );
+
+        ui.add_space(8.0);
+        ui.separator();
+        egui::CollapsingHeader::new("Дополнительно")
+            .id_salt("record_advanced")
+            .show(ui, |ui| {
+                ui.label("Интервал ключевых кадров");
+                ui.add(egui::Slider::new(&mut self.draft.gop, 0.5..=5.0).suffix(" с"));
+                ui.label("Лимит памяти");
+                ui.add(egui::Slider::new(&mut self.draft.max_mb, 50..=4096).suffix(" МиБ"));
+            });
+    }
+
     /// Кодек и кодировщик: в списке только то, что прошло проверку на
     /// этой машине. Пока проверка идёт, доступен «Автоматически».
     fn encoder_section(&mut self, ui: &mut egui::Ui) {
@@ -520,6 +788,7 @@ impl App {
         let current_codec = crate::encoders::codec_for(&self.draft);
         let mut codec = current_codec;
         egui::ComboBox::from_id_salt("video_codec")
+            .truncate()
             .selected_text(codec.label())
             .width(ui.available_width())
             .show_ui(ui, |ui| {
@@ -569,6 +838,7 @@ impl App {
                 .unwrap_or_else(|| e.clone()),
         };
         egui::ComboBox::from_id_salt("video_encoder")
+            .truncate()
             .selected_text(selected)
             .width(ui.available_width())
             .show_ui(ui, |ui| {
@@ -639,6 +909,7 @@ impl App {
         ui.label("Режим записи");
         let mut mode = self.draft.audio.mode();
         egui::ComboBox::from_id_salt("audio_mode")
+            .truncate()
             .selected_text(mode.label())
             .width(ui.available_width())
             .show_ui(ui, |ui| {
@@ -670,6 +941,8 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Кодек");
             egui::ComboBox::from_id_salt("audio_codec")
+                .truncate()
+                .width(ui.available_width())
                 .selected_text(self.draft.audio.codec.label())
                 .show_ui(ui, |ui| {
                     for p in [
@@ -723,6 +996,29 @@ impl App {
             }
         }
 
+        ui.add_space(4.0);
+        let mut refresh_devices = false;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Устройства").small().weak());
+            let btn_label = if self.audio_devices_scanning {
+                "Поиск устройств…"
+            } else {
+                "Обновить устройства"
+            };
+            ui.add_enabled_ui(!self.audio_devices_scanning, |ui| {
+                if ui
+                    .small_button(btn_label)
+                    .on_hover_text("Повторно перечислить аудиоустройства в фоне")
+                    .clicked()
+                {
+                    refresh_devices = true;
+                }
+            });
+        });
+        if refresh_devices {
+            self.start_audio_device_scan(Some(ui.ctx().clone()));
+        }
+
         for source in AudioSource::ALL {
             let enabled = match source {
                 AudioSource::System => self.draft.audio.system,
@@ -752,15 +1048,58 @@ impl App {
                 self.service.restart();
                 self.toast(format!("{}: пробую открыть снова", source.label()), false);
             }
+            let devices = self.audio_devices.for_source(source);
+            let selected_id = self.draft.audio.device(source).map(str::to_owned);
+            let selected_label = device_combo_label(selected_id.as_deref(), devices);
+            let is_disconnected = selected_id
+                .as_deref()
+                .is_some_and(|id| !devices.iter().any(|(d, _)| d == id));
+            let mut next_device = selected_id.clone();
+            egui::ComboBox::from_id_salt(("audio_device", source.tag()))
+                .truncate()
+                .selected_text(selected_label)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut next_device, None, "По умолчанию");
+                    if is_disconnected {
+                        if let Some(id) = &selected_id {
+                            ui.selectable_value(
+                                &mut next_device,
+                                Some(id.clone()),
+                                format!("{id} (отключено)"),
+                            );
+                        }
+                    }
+                    for (id, name) in devices {
+                        ui.selectable_value(&mut next_device, Some(id.clone()), name);
+                    }
+                });
+            if next_device != selected_id {
+                *self.draft.audio.device_mut(source) = next_device;
+            }
             let volume = match source {
                 AudioSource::System => &mut self.draft.audio.system_volume,
                 AudioSource::Mic => &mut self.draft.audio.mic_volume,
             };
             ui.add(egui::Slider::new(volume, 0.0..=2.0).text("громкость"));
         }
-        ui.add_space(4.0);
-        ui.label("Битрейт дорожки");
-        ui.add(egui::Slider::new(&mut self.draft.audio.bitrate, 64..=320).suffix(" кбит/с"));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("Громкость меняется на лету, без перезапуска записи")
+                    .small()
+                    .weak(),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new("Дополнительно")
+            .id_salt("audio_advanced")
+            .show(ui, |ui| {
+                ui.label("Битрейт дорожки");
+                ui.add(
+                    egui::Slider::new(&mut self.draft.audio.bitrate, 64..=320).suffix(" кбит/с"),
+                );
+            });
     }
 
     fn overlay_section(&mut self, ui: &mut egui::Ui) {
@@ -769,6 +1108,7 @@ impl App {
         ui.checkbox(&mut o.enabled, "Оверлей поверх игры");
         if o.enabled {
             egui::ComboBox::from_id_salt("overlay_corner")
+                .truncate()
                 .selected_text(o.corner.label())
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
@@ -777,6 +1117,7 @@ impl App {
                     }
                 });
             egui::ComboBox::from_id_salt("overlay_show")
+                .truncate()
                 .selected_text(match o.show {
                     OverlayShow::Always => "показывать всегда",
                     OverlayShow::AfterSave => "только после сохранения",
@@ -915,7 +1256,7 @@ impl App {
                 let exe = std::env::current_exe()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| "replay-rs".into());
-                ui.ctx().copy_text(format!("{exe} --save"));
+                ui.ctx().copy_text(save_command_line(&exe));
             }
         });
     }
@@ -934,9 +1275,22 @@ impl App {
                 *open_folder = true;
             }
         };
+        let filter_active = !self.clip_filter.trim().is_empty();
+        let visible_indices: Vec<usize> = self
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| clip_matches_filter(&c.path, &self.clip_filter))
+            .map(|(i, _)| i)
+            .collect();
+        let count_label = if filter_active {
+            format!("{} из {}", visible_indices.len(), self.clips.len())
+        } else {
+            clips_count(self.clips.len())
+        };
         ui.horizontal(|ui| {
             ui.heading("Библиотека");
-            ui.weak(clips_count(self.clips.len()));
+            ui.weak(&count_label);
             if !narrow {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     buttons(ui, &mut refresh, &mut open_folder)
@@ -947,13 +1301,35 @@ impl App {
             ui.horizontal(|ui| buttons(ui, &mut refresh, &mut open_folder));
         }
         if refresh {
-            self.refresh_clips();
+            self.start_scan(Some(ui.ctx().clone()));
         }
         if open_folder {
             crate::platform::open_or_warn(&self.rec.config().output);
         }
         ui.weak("Последние сохранённые моменты · новые сверху");
-        ui.add_space(18.0);
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let clear_w = if self.clip_filter.is_empty() {
+                0.0
+            } else {
+                34.0
+            };
+            let edit_w = (ui.available_width() - clear_w).clamp(120.0, 320.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.clip_filter)
+                    .hint_text("Поиск по имени файла…")
+                    .desired_width(edit_w),
+            );
+            if !self.clip_filter.is_empty()
+                && ui
+                    .small_button("×")
+                    .on_hover_text("Очистить поиск")
+                    .clicked()
+            {
+                self.clip_filter.clear();
+            }
+        });
+        ui.add_space(12.0);
 
         if self.clips.is_empty() {
             card().show(ui, |ui| {
@@ -974,20 +1350,51 @@ impl App {
             return;
         }
 
+        if visible_indices.is_empty() {
+            card().show(ui, |ui| {
+                ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("Ничего не найдено").size(18.0).strong());
+                    ui.add_space(6.0);
+                    ui.weak("Попробуйте другой запрос или очистите поиск.");
+                    ui.add_space(8.0);
+                    if ui.button("Сбросить поиск").clicked() {
+                        self.clip_filter.clear();
+                    }
+                });
+                ui.add_space(24.0);
+            });
+            return;
+        }
+
         let mut request = None;
+        let focus_rename = std::mem::take(&mut self.rename_focus);
+        let clips = &self.clips;
+        let renaming = &mut self.renaming;
         egui::ScrollArea::vertical()
             .id_salt("clips_scroll")
             .show(ui, |ui| {
-                for clip in &self.clips {
-                    clip_row(ui, clip, &mut request);
+                for idx in visible_indices {
+                    let clip = &clips[idx];
+                    let edit_buf = renaming
+                        .as_mut()
+                        .filter(|(p, _)| p == &clip.path)
+                        .map(|(_, name)| name);
+                    let focus_this = edit_buf.is_some() && focus_rename;
+                    clip_row(ui, clip, edit_buf, focus_this, &mut request);
                     ui.add_space(10.0);
                 }
             });
         match request {
             Some(ClipAction::Delete(p)) => self.pending_delete = Some(p),
             Some(ClipAction::View(p)) => {
+                self.renaming = None;
                 self.viewer = Some(crate::player_view::PlayerView::open(&p, ui.ctx()))
             }
+            Some(ClipAction::StartRename(p)) => self.start_rename(p),
+            Some(ClipAction::CommitRename(p, name)) => self.rename_clip(&p, &name),
+            Some(ClipAction::CancelRename) => self.renaming = None,
             None => {}
         }
     }
@@ -1020,7 +1427,7 @@ impl App {
                     ),
                     false,
                 );
-                self.refresh_clips();
+                self.start_scan(Some(ui.ctx().clone()));
             }
             ViewAction::Notice(text, is_error) => self.toast(text, is_error),
         }
@@ -1047,7 +1454,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Удалить").clicked() {
-                        self.delete_clip(&path);
+                        self.delete_clip(&path, Some(ctx.clone()));
                         self.pending_delete = None;
                     }
                     if ui.button("Отмена").clicked() {
@@ -1061,6 +1468,16 @@ impl App {
     }
 }
 
+/// Ниже этой высоты окна шапка становится компактной.
+const COMPACT_HEIGHT: f32 = 900.0;
+
+/// Точка состояния. Кругом, а не глифом «●»: во встроенных шрифтах egui
+/// его нет, и вместо точки рисовался пустой квадрат.
+fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
 /// Ширина панели настроек.
 const SETTINGS_WIDTH: f32 = 310.0;
 
@@ -1071,17 +1488,26 @@ const THUMB_SIZE: egui::Vec2 = egui::vec2(160.0, 90.0);
 enum ClipAction {
     View(PathBuf),
     Delete(PathBuf),
+    StartRename(PathBuf),
+    CommitRename(PathBuf, String),
+    CancelRename,
 }
 
 /// Карточка одного клипа: превью, имя, метаданные, кнопки.
-fn clip_row(ui: &mut egui::Ui, clip: &Clip, delete_request: &mut Option<ClipAction>) -> egui::Rect {
+fn clip_row(
+    ui: &mut egui::Ui,
+    clip: &Clip,
+    rename_buf: Option<&mut String>,
+    focus_rename: bool,
+    request: &mut Option<ClipAction>,
+) -> egui::Rect {
     let rect = card()
         .show(ui, |ui| {
             ui.set_min_width((ui.available_width() - 2.0).max(0.0));
             // На узком окне метаданные переходят под превью.
             let compact = ui.available_width() < 460.0;
             if compact {
-                ui.vertical(|ui| clip_row_contents(ui, clip, delete_request));
+                ui.vertical(|ui| clip_row_contents(ui, clip, rename_buf, focus_rename, request));
             } else {
                 // Высоту ряда ограничиваем высотой превью. with_layout с
                 // горизонтальной раскладкой внутри вертикальной панели забирает
@@ -1090,7 +1516,7 @@ fn clip_row(ui: &mut egui::Ui, clip: &Clip, delete_request: &mut Option<ClipActi
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), THUMB_SIZE.y),
                     egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| clip_row_contents(ui, clip, delete_request),
+                    |ui| clip_row_contents(ui, clip, rename_buf, focus_rename, request),
                 );
             }
         })
@@ -1100,7 +1526,13 @@ fn clip_row(ui: &mut egui::Ui, clip: &Clip, delete_request: &mut Option<ClipActi
     rect
 }
 
-fn clip_row_contents(ui: &mut egui::Ui, clip: &Clip, delete_request: &mut Option<ClipAction>) {
+fn clip_row_contents(
+    ui: &mut egui::Ui,
+    clip: &Clip,
+    rename_buf: Option<&mut String>,
+    focus_rename: bool,
+    request: &mut Option<ClipAction>,
+) {
     // На узкой карточке превью сжимается под её ширину с сохранением 16:9:
     // превью фиксированной ширины само вылезало за правый край.
     let thumb = if ui.available_width() < THUMB_SIZE.x {
@@ -1127,8 +1559,31 @@ fn clip_row_contents(ui: &mut egui::Ui, clip: &Clip, delete_request: &mut Option
             MUTED,
         );
     }
+    let is_renaming = rename_buf.is_some();
     ui.vertical(|ui| {
-        ui.add(egui::Label::new(egui::RichText::new(file_name(&clip.path)).strong()).wrap());
+        if let Some(buf) = rename_buf {
+            ui.horizontal_wrapped(|ui| {
+                let edit_w = (ui.available_width() - 120.0).clamp(110.0, 280.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(buf)
+                        .id_salt(("clip_rename", &clip.path))
+                        .desired_width(edit_w),
+                );
+                if focus_rename {
+                    resp.request_focus();
+                }
+                let enter = (resp.has_focus() || resp.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if enter || ui.small_button("ОК").clicked() {
+                    *request = Some(ClipAction::CommitRename(clip.path.clone(), buf.clone()));
+                } else if esc || ui.small_button("Отмена").clicked() {
+                    *request = Some(ClipAction::CancelRename);
+                }
+            });
+        } else {
+            ui.add(egui::Label::new(egui::RichText::new(file_name(&clip.path)).strong()).wrap());
+        }
         let date: chrono::DateTime<chrono::Local> = clip.modified.into();
         ui.weak(format!(
             "{} · {:.1} МБ · MP4",
@@ -1143,7 +1598,7 @@ fn clip_row_contents(ui: &mut egui::Ui, clip: &Clip, delete_request: &mut Option
                 .on_hover_text("Просмотр и обрезка внутри replay-rs")
                 .clicked()
             {
-                *delete_request = Some(ClipAction::View(clip.path.clone()));
+                *request = Some(ClipAction::View(clip.path.clone()));
             }
             if ui
                 .button("Открыть")
@@ -1152,41 +1607,145 @@ fn clip_row_contents(ui: &mut egui::Ui, clip: &Clip, delete_request: &mut Option
             {
                 crate::platform::open_or_warn(&clip.path);
             }
+            if !is_renaming
+                && ui
+                    .button("Переименовать")
+                    .on_hover_text("Быстро переименовать файл клипа")
+                    .clicked()
+            {
+                *request = Some(ClipAction::StartRename(clip.path.clone()));
+            }
             if ui
                 .button(egui::RichText::new("Удалить").color(DANGER))
                 .clicked()
             {
-                *delete_request = Some(ClipAction::Delete(clip.path.clone()));
+                *request = Some(ClipAction::Delete(clip.path.clone()));
             }
         });
     });
 }
 
-/// Точка и подпись состояния источника звука: есть ли сигнал прямо сейчас.
+/// Индикатор источника звука: при наличии сигнала рисует компактный VU-метр
+/// (`-60..=0 дБ`), а для остальных состояний — точку и текстовый статус.
 fn source_indicator(ui: &mut egui::Ui, status: &crate::audio::SourceStatus) {
-    use crate::audio::SourceStatus;
-    let color = match status {
-        SourceStatus::Signal { .. } => ACCENT,
-        SourceStatus::Failed(_) => DANGER,
-        SourceStatus::NoData => WARNING,
-        SourceStatus::Silent | SourceStatus::Off => MUTED,
-    };
-    let resp = ui.label(
-        egui::RichText::new(format!("● {}", status.label()))
-            .color(color)
-            .small(),
-    );
+    use crate::audio::{LevelZone, SourceStatus};
     match status {
-        SourceStatus::Failed(reason) => {
-            resp.on_hover_text(format!(
-                "{reason}\nЗапись идёт без этого источника. «Повторить» откроет его снова."
-            ));
+        SourceStatus::Signal { peak_db } => {
+            vu_meter(ui, *peak_db);
+            let color = match crate::audio::peak_db_zone(*peak_db) {
+                LevelZone::Normal => ACCENT,
+                LevelZone::High => WARNING,
+                LevelZone::Peak => DANGER,
+            };
+            ui.label(
+                egui::RichText::new(format!("{peak_db:.0} дБ"))
+                    .color(color)
+                    .small(),
+            );
         }
-        SourceStatus::NoData => {
-            resp.on_hover_text("Источник открыт, но буферов от него нет: например, ничего не играет. В клип пойдёт тишина.");
+        _ => {
+            let color = match status {
+                SourceStatus::Signal { .. } => ACCENT,
+                SourceStatus::Failed(_) => DANGER,
+                SourceStatus::NoData => WARNING,
+                SourceStatus::Silent | SourceStatus::Off => MUTED,
+            };
+            status_dot(ui, color);
+            let resp = ui.label(egui::RichText::new(status.label()).color(color).small());
+            match status {
+                SourceStatus::Failed(reason) => {
+                    resp.on_hover_text(format!(
+                        "{reason}\nЗапись идёт без этого источника. «Повторить» откроет его снова."
+                    ));
+                }
+                SourceStatus::NoData => {
+                    resp.on_hover_text("Источник открыт, но буферов от него нет: например, ничего не играет. В клип пойдёт тишина.");
+                }
+                _ => {}
+            }
         }
-        _ => {}
     }
+}
+
+/// Компактная горизонтальная полоска уровня сигнала (`-60..=0 дБ`):
+/// до `-12 дБ` акцентная, до `-3 дБ` жёлтая, выше `-3 дБ` красная.
+fn vu_meter(ui: &mut egui::Ui, peak_db: f32) {
+    let size = egui::vec2(82.0, 9.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, BACKGROUND);
+    painter.rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(43, 55, 71)),
+        egui::StrokeKind::Inside,
+    );
+
+    let frac = crate::audio::peak_db_normalized(peak_db);
+    if frac > 0.0 {
+        let warn_f = crate::audio::peak_db_normalized(crate::audio::WARN_DB);
+        let peak_f = crate::audio::peak_db_normalized(crate::audio::PEAK_DB);
+        let inner = rect.shrink(1.0);
+        let x_at = |t: f32| inner.left() + inner.width() * t.clamp(0.0, 1.0);
+
+        let segments = [
+            (0.0, frac.min(warn_f), ACCENT),
+            (warn_f, frac.min(peak_f), WARNING),
+            (peak_f, frac, DANGER),
+        ];
+        for (a, b, color) in segments {
+            if b > a {
+                let seg = egui::Rect::from_min_max(
+                    egui::pos2(x_at(a), inner.top()),
+                    egui::pos2(x_at(b), inner.bottom()),
+                );
+                painter.rect_filled(seg, 2.0, color);
+            }
+        }
+    }
+    resp.on_hover_text(format!("Уровень сигнала: {peak_db:.1} дБ"));
+}
+
+/// Проверяет, подходит ли имя файла клипа под строку поиска (без учёта регистра).
+fn clip_matches_filter(path: &std::path::Path, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    file_name(path).to_lowercase().contains(&q.to_lowercase())
+}
+
+/// Проверяет новое имя клипа: сохраняет расширение `.mp4`, запрещает пути и
+/// недопустимые символы, и не даёт перезаписать существующий файл.
+fn validate_rename_target(old_path: &std::path::Path, raw_input: &str) -> Result<PathBuf, String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err("имя не может быть пустым".into());
+    }
+    let stem = trimmed
+        .strip_suffix(".mp4")
+        .or_else(|| trimmed.strip_suffix(".MP4"))
+        .unwrap_or(trimmed)
+        .trim();
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return Err("укажите корректное имя файла".into());
+    }
+    let bad_char = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '/' | '\\' | '\0' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
+            )
+    };
+    if stem.chars().any(bad_char) {
+        return Err("имя содержит недопустимые символы".into());
+    }
+    let final_name = format!("{stem}.mp4");
+    let target = old_path.with_file_name(final_name);
+    if target != old_path && target.exists() {
+        return Err("файл с таким именем уже существует".into());
+    }
+    Ok(target)
 }
 
 /// «1 клип», «3 клипа», «11 клипов».
@@ -1198,6 +1757,25 @@ fn clips_count(n: usize) -> String {
         _ => "клипов",
     };
     format!("{n} {word}")
+}
+
+/// Ограничивает `draft.save_seconds` сверху значением `draft.seconds` и
+/// возвращает верхнюю границу ползунка «Сохранять последние».
+fn clamp_save_seconds(draft: &mut Config) -> f64 {
+    let max_save = draft.seconds.max(5.0);
+    if draft.save_seconds > max_save {
+        draft.save_seconds = max_save;
+    }
+    max_save
+}
+
+/// Команда для кнопки «копировать»: путь с пробелами берётся в кавычки.
+fn save_command_line(exe: &str) -> String {
+    if exe.chars().any(char::is_whitespace) {
+        format!("\"{exe}\" --save")
+    } else {
+        format!("{exe} --save")
+    }
 }
 
 fn file_name(p: &std::path::Path) -> String {
@@ -1266,6 +1844,18 @@ fn configure_style(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
+/// Текст выбранного пункта в `ComboBox` выбора аудиоустройства.
+fn device_combo_label(selected: Option<&str>, devices: &[(String, String)]) -> String {
+    match selected {
+        None => "По умолчанию".into(),
+        Some(id) => devices
+            .iter()
+            .find(|(dev_id, _)| dev_id == id)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| format!("{id} (отключено)")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1278,6 +1868,9 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         App {
             draft: cfg.clone(),
+            settings_tab: SettingsTab::Record,
+            audio_devices: crate::audio::AudioDevices::default(),
+            audio_devices_scanning: false,
             rec: Arc::new(Recorder::new(cfg, Some(crate::audio::AudioCodec::Aac))),
             service: Arc::new(CaptureService::inert()),
             shortcuts: Arc::new(Shortcuts::inert(shortcut)),
@@ -1287,15 +1880,24 @@ mod tests {
                 modified: std::time::SystemTime::UNIX_EPOCH,
                 thumb: None,
             }],
+            clip_filter: String::new(),
+            renaming: None,
+            rename_focus: false,
             tx,
             rx,
             toast: None,
             pending_delete: None,
             saving: false,
             thumb_known: HashSet::new(),
+            thumb_pool: None,
             last_scan: Instant::now(),
+            scan_in_flight: false,
+            rescan_queued: false,
             viewer: None,
             overlay: None,
+            #[cfg(target_os = "linux")]
+            tray: None,
+            compact: false,
         }
     }
 
@@ -1363,20 +1965,23 @@ mod tests {
             ),
         ];
         for (name, st, out) in cases {
-            for size in [[1130.0, 815.0], [760.0, 480.0], [1600.0, 900.0]] {
-                let ctx = egui::Context::default();
-                let mut app = test_app(st.clone(), out.clone());
-                let w = settings_width(&mut app, &ctx, size);
-                assert!(
-                    w <= SETTINGS_WIDTH + 1.0,
-                    "{name}, окно {size:?}: панель настроек {w:.0} px вместо {SETTINGS_WIDTH}"
-                );
+            for tab in SettingsTab::ALL {
+                for size in [[1130.0, 815.0], [760.0, 480.0], [1600.0, 900.0]] {
+                    let ctx = egui::Context::default();
+                    let mut app = test_app(st.clone(), out.clone());
+                    app.settings_tab = tab;
+                    let w = settings_width(&mut app, &ctx, size);
+                    assert!(
+                        w <= SETTINGS_WIDTH + 1.0,
+                        "{name}, вкладка {tab:?}, окно {size:?}: панель настроек {w:.0} px вместо {SETTINGS_WIDTH}"
+                    );
+                }
             }
         }
     }
 
-    /// Секция звука во всех режимах — включая отказ микрофона с длинной
-    /// причиной — не раздувает панель настроек.
+    /// Секция звука во всех режимах — включая VU-метр и отказ микрофона с
+    /// длинной причиной — не раздувает панель настроек.
     #[test]
     fn audio_section_fits_in_every_mode() {
         use crate::audio::AudioSource;
@@ -1391,7 +1996,11 @@ mod tests {
                 },
                 tmp.clone(),
             );
+            app.settings_tab = SettingsTab::Audio;
             app.draft.audio.set_mode(mode);
+            let sys_meter = app.rec.meters.get(AudioSource::System);
+            sys_meter.activate();
+            sys_meter.record_peak(-6.0);
             app.rec.meters.get(AudioSource::Mic).fail(
                 "Failed to connect: No such entity — очень длинная причина отказа \
                  микрофона, которая не должна растягивать панель"
@@ -1406,7 +2015,7 @@ mod tests {
     }
 
     /// Просмотр битого клипа показывает ошибку, а не виснет и не падает;
-    /// «← Библиотека» возвращает список.
+    /// «К библиотеке» возвращает список.
     #[test]
     fn viewer_of_broken_clip_reports_error_and_closes() {
         gstreamer::init().unwrap();
@@ -1457,10 +2066,192 @@ mod tests {
             },
             std::env::temp_dir().join("replay-gui-overlay"),
         );
+        app.settings_tab = SettingsTab::Overlay;
         app.draft.overlay.enabled = true;
         app.draft.overlay.notify_on_save = true;
         let w = settings_width(&mut app, &ctx, [760.0, 480.0]);
         assert!(w <= SETTINGS_WIDTH + 1.0, "панель настроек {w:.0} px");
+    }
+
+    /// Футер с кнопками «Применить» / «Отменить» и предупреждением о
+    /// несохранённых изменениях закреплён внизу панели и виден без прокрутки
+    /// даже в компактном окне 760×480.
+    #[test]
+    fn settings_footer_is_pinned_in_compact_window() {
+        let size = [760.0, 480.0];
+        for tab in SettingsTab::ALL {
+            let ctx = egui::Context::default();
+            let mut app = test_app(
+                crate::shortcuts::ShortcutState {
+                    registered: true,
+                    ..Default::default()
+                },
+                std::env::temp_dir().join("replay-gui-footer"),
+            );
+            app.settings_tab = tab;
+            app.draft.seconds += 10.0;
+            let mut shapes = Vec::new();
+            for _ in 0..5 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                shapes = out.shapes;
+            }
+            for label in ["Применить", "Отменить", "есть несохранённые изменения"]
+            {
+                let rect = find_text(&shapes, label)
+                    .unwrap_or_else(|| panic!("{tab:?}: не найдена надпись «{label}»"));
+                assert!(
+                    rect.bottom() <= size[1],
+                    "{tab:?}: «{label}» ушла за нижний край окна (y={:.0} > {})",
+                    rect.bottom(),
+                    size[1]
+                );
+            }
+        }
+    }
+
+    /// Ищет на кадре надпись `text` и возвращает её прямоугольник.
+    fn find_text(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text.contains(text) => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|c| walk(&c.shape, text))
+    }
+
+    /// Клип из одних IDR-кадров 64×64 — его декодирует любой H.264-декодер.
+    fn tiny_clip(path: &std::path::Path) {
+        const IDR: &[u8] = &[
+            0x00, 0x00, 0x00, 0x01, 0x09, 0xF0, 0x00, 0x00, 0x00, 0x01, 0x27, 0x64, 0x00, 0x0A,
+            0xAC, 0x56, 0x41, 0x09, 0xBF, 0xF0, 0x00, 0x10, 0x00, 0x11, 0x00, 0x00, 0x03, 0x00,
+            0x01, 0x00, 0x00, 0x03, 0x00, 0x3C, 0x9D, 0xA0, 0x80, 0x42, 0x58, 0x00, 0x00, 0x00,
+            0x01, 0x28, 0xEE, 0x3C, 0xB0, 0x00, 0x00, 0x00, 0x01, 0x25, 0xB8, 0x10, 0x06, 0x42,
+            0x7F, 0xDE, 0x08, 0xE5, 0xF1, 0x03, 0xCD, 0xFF, 0x9B, 0x80, 0x3A, 0xDC, 0x95, 0xBE,
+            0x3D, 0x1B, 0x16, 0x02, 0x62, 0xBA, 0xD8, 0x4C, 0xC5, 0xF0, 0xCA, 0xC6, 0xAC, 0x0B,
+            0x7C,
+        ];
+        let frames: Vec<crate::ringbuf::Frame> = (0..90)
+            .map(|i| crate::ringbuf::Frame::new(IDR, i * crate::ringbuf::NS / 30, true))
+            .collect();
+        crate::saver::write_clip(&frames, 30, path).unwrap();
+    }
+
+    /// Регрессия: в окне 1127×888 (не развёрнутом) кнопки обрезки уходили
+    /// за нижний край просмотра, и до них было не добраться. В обычном
+    /// окне они видны без прокрутки, в минимальном — достижимы прокруткой.
+    #[test]
+    fn viewer_controls_fit_a_windowed_app() {
+        gstreamer::init().unwrap();
+        if gstreamer::ElementFactory::find("avdec_h264").is_none()
+            && gstreamer::ElementFactory::find("openh264dec").is_none()
+            && gstreamer::ElementFactory::find("vah264dec").is_none()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("replay-gui-fit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("replay_fit.mp4");
+        tiny_clip(&clip);
+        for (size, must_be_visible) in [([1127.0, 888.0], true), ([760.0, 480.0], false)] {
+            let ctx = egui::Context::default();
+            let mut app = test_app(
+                crate::shortcuts::ShortcutState {
+                    registered: true,
+                    ..Default::default()
+                },
+                dir.clone(),
+            );
+            app.viewer = Some(crate::player_view::PlayerView::open(&clip, &ctx));
+            let frame = |app: &mut App, scroll: f32| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                    ..Default::default()
+                };
+                if scroll != 0.0 {
+                    input.events.push(egui::Event::PointerMoved(egui::pos2(
+                        size[0] - 200.0,
+                        size[1] - 60.0,
+                    )));
+                    input.events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, scroll),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                out.shapes
+            };
+            // Ждём, пока плеер откроется и придёт первый кадр.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut shapes = frame(&mut app, 0.0);
+            while find_text(&shapes, "Играть").is_none() {
+                assert!(Instant::now() < deadline, "{size:?}: просмотр не открылся");
+                std::thread::sleep(Duration::from_millis(30));
+                shapes = frame(&mut app, 0.0);
+            }
+            for _ in 0..4 {
+                shapes = frame(&mut app, 0.0);
+            }
+            if !must_be_visible {
+                for _ in 0..10 {
+                    shapes = frame(&mut app, -400.0);
+                }
+            }
+            let button = find_text(&shapes, "Сохранить фрагмент")
+                .unwrap_or_else(|| panic!("{size:?}: «Сохранить фрагмент» не видна"));
+            assert!(
+                button.bottom() <= size[1],
+                "{size:?}: «Сохранить фрагмент» на y={:.0} — за краем окна",
+                button.bottom()
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Длинное имя кодировщика в списке не раздувает панель настроек.
+    #[test]
+    fn long_encoder_label_is_truncated() {
+        gstreamer::init().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = test_app(
+            crate::shortcuts::ShortcutState {
+                registered: true,
+                ..Default::default()
+            },
+            std::env::temp_dir().join("replay-gui-enc"),
+        );
+        let spec = crate::encoders::resolve_quick(&Config {
+            encoder: crate::config::Encoder::Element("varenderD129h264lpenc".into()),
+            ..Config::default()
+        })
+        .unwrap();
+        app.rec.merge_discovery(crate::encoders::Discovery {
+            probed: vec![crate::encoders::Probed {
+                spec: spec.clone(),
+                outcome: crate::encoders::ProbeOutcome::Works { millis: 1 },
+            }],
+            millis: 1,
+        });
+        app.rec.set_active_encoder(Some(spec), None);
+        app.draft.encoder = crate::config::Encoder::Element("varenderD129h264lpenc".into());
+        for size in [[1127.0, 888.0], [760.0, 480.0]] {
+            let w = settings_width(&mut app, &ctx, size);
+            assert!(
+                w <= SETTINGS_WIDTH + 1.0,
+                "{size:?}: панель настроек {w:.0} px"
+            );
+        }
     }
 
     /// Регрессия: на узкой панели кнопки карточки вылезали за правый край.
@@ -1486,7 +2277,7 @@ mod tests {
         let mut out = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 let mut del = None;
-                card = clip_row(ui, &clip, &mut del);
+                card = clip_row(ui, &clip, None, false, &mut del);
             });
         });
         out.textures_delta.clear();
@@ -1532,7 +2323,7 @@ mod tests {
             egui::CentralPanel::default().show(ui, |ui| {
                 let top = ui.cursor().min.y;
                 let mut del = None;
-                clip_row(ui, &clip, &mut del);
+                clip_row(ui, &clip, None, false, &mut del);
                 card_rect = egui::Rect::from_min_max(
                     egui::pos2(0.0, top),
                     egui::pos2(900.0, ui.cursor().min.y),
@@ -1548,5 +2339,202 @@ mod tests {
             card_rect.height(),
             THUMB_SIZE.y
         );
+    }
+
+    #[test]
+    fn save_command_line_quotes_paths_with_spaces() {
+        assert_eq!(
+            save_command_line("/usr/bin/replay-rs"),
+            "/usr/bin/replay-rs --save"
+        );
+        assert_eq!(
+            save_command_line(r"C:\Program Files\replay-rs\replay-rs.exe"),
+            "\"C:\\Program Files\\replay-rs\\replay-rs.exe\" --save"
+        );
+    }
+
+    #[test]
+    fn shrinking_buffer_seconds_clamps_save_seconds() {
+        let mut draft = Config {
+            seconds: 60.0,
+            save_seconds: 50.0,
+            ..Config::default()
+        };
+        draft.seconds = 20.0;
+        let max_save = clamp_save_seconds(&mut draft);
+        assert_eq!(max_save, 20.0);
+        assert_eq!(draft.save_seconds, 20.0);
+    }
+
+    #[test]
+    fn clip_filter_matches_case_insensitively() {
+        let p = PathBuf::from("/clips/Босс_Фаза2_2026.mp4");
+        assert!(clip_matches_filter(&p, ""));
+        assert!(clip_matches_filter(&p, "   "));
+        assert!(clip_matches_filter(&p, "босс"));
+        assert!(clip_matches_filter(&p, "ФАЗА2"));
+        assert!(clip_matches_filter(&p, "2026.MP4"));
+        assert!(!clip_matches_filter(&p, "clutch"));
+    }
+
+    #[test]
+    fn validate_rename_target_checks_extension_chars_and_collisions() {
+        let dir = std::env::temp_dir().join(format!("replay-gui-val-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("replay_a.mp4");
+        let b = dir.join("replay_b.mp4");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+
+        assert_eq!(
+            validate_rename_target(&a, "my_clutch").unwrap(),
+            dir.join("my_clutch.mp4")
+        );
+        assert_eq!(
+            validate_rename_target(&a, "  my_clutch.mp4  ").unwrap(),
+            dir.join("my_clutch.mp4")
+        );
+        // То же самое имя допустимо (превратится в no-op).
+        assert_eq!(validate_rename_target(&a, "replay_a").unwrap(), a);
+
+        // Коллизия с существующим файлом запрещена.
+        assert!(validate_rename_target(&a, "replay_b").is_err());
+        assert!(validate_rename_target(&a, "replay_b.mp4").is_err());
+
+        // Пустые, спец-имена и разделители пути запрещены.
+        for bad in [
+            "", "   ", ".mp4", ".", "..", "a/b", r"a\b", "bad:name", "a*b",
+        ] {
+            assert!(
+                validate_rename_target(&a, bad).is_err(),
+                "должно отклонить {bad:?}"
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rename_clip_moves_file_and_thumbnail() {
+        let dir = std::env::temp_dir().join(format!("replay-gui-ren-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_clip = dir.join("replay_old.mp4");
+        let taken = dir.join("taken.mp4");
+        std::fs::write(&old_clip, b"video").unwrap();
+        std::fs::write(&taken, b"other").unwrap();
+
+        let old_thumb = thumbs::thumb_path(&old_clip);
+        std::fs::create_dir_all(old_thumb.parent().unwrap()).unwrap();
+        std::fs::write(&old_thumb, b"jpeg").unwrap();
+
+        let mut app = test_app(crate::shortcuts::ShortcutState::default(), dir.clone());
+        app.clips = vec![Clip {
+            path: old_clip.clone(),
+            size: 5,
+            modified: SystemTime::UNIX_EPOCH,
+            thumb: Some(old_thumb.clone()),
+        }];
+
+        // Попытка перезаписать существующий файл отклоняется.
+        app.rename_clip(&old_clip, "taken");
+        assert!(old_clip.exists());
+        assert_eq!(app.clips[0].path, old_clip);
+
+        // Корректное переименование переносит и файл, и превью.
+        app.rename_clip(&old_clip, "highlight");
+        let new_clip = dir.join("highlight.mp4");
+        assert!(!old_clip.exists());
+        assert!(new_clip.exists());
+        assert_eq!(app.clips[0].path, new_clip);
+        let new_thumb = app.clips[0].thumb.clone().expect("превью должно переехать");
+        assert!(new_thumb.exists());
+        assert!(!old_thumb.exists());
+
+        thumbs::remove_thumb(&new_clip);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn background_scan_updates_clips_and_ignores_stale_dir() {
+        let dir = std::env::temp_dir().join(format!("replay-gui-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip_path = dir.join("replay_bg.mp4");
+        std::fs::write(&clip_path, b"12345").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = test_app(crate::shortcuts::ShortcutState::default(), dir.clone());
+        app.clips.clear();
+        app.start_scan(None);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.clips.is_empty() && Instant::now() < deadline {
+            app.drain_messages(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.clips.len(), 1);
+        assert_eq!(app.clips[0].path, clip_path);
+        assert!(!app.scan_in_flight);
+
+        // Устаревшее сообщение из другой папки не должно затирать текущий список.
+        app.apply_scanned_clips(PathBuf::from("/nonexistent/other"), Vec::new());
+        assert_eq!(app.clips.len(), 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn device_combo_label_handles_default_known_and_disconnected() {
+        let devices = vec![(
+            "alsa_output.pci.analog-stereo.monitor".to_owned(),
+            "Monitor of Built-in Audio".to_owned(),
+        )];
+        assert_eq!(device_combo_label(None, &devices), "По умолчанию");
+        assert_eq!(
+            device_combo_label(Some("alsa_output.pci.analog-stereo.monitor"), &devices),
+            "Monitor of Built-in Audio"
+        );
+        assert_eq!(
+            device_combo_label(Some("usb_headset_missing.monitor"), &devices),
+            "usb_headset_missing.monitor (отключено)"
+        );
+    }
+
+    /// Длинные названия найденных и отключённых аудиоустройств обрезаются
+    /// и не растягивают панель настроек `SETTINGS_WIDTH`.
+    #[test]
+    fn long_audio_device_names_do_not_widen_settings_panel() {
+        use crate::config::AudioMode;
+        let tmp = std::env::temp_dir().join("replay-gui-audio-dev");
+        let long_sys_id = "alsa_output.usb-Very_Long_Vendor_Name_Pro_Audio_Interface_32bit_384kHz-00.analog-surround-71.monitor";
+        let long_sys_name = "Monitor of Very Long Vendor Name Pro Audio Interface 32-bit 384kHz Surround 7.1 Analog Output";
+        let long_missing_mic = "{0.0.1.00000000}.{disconnected-extremely-long-microphone-device-identifier-that-must-be-truncated}";
+
+        for mode in [
+            AudioMode::SystemOnly,
+            AudioMode::MicOnly,
+            AudioMode::Separate,
+        ] {
+            for size in [[1130.0, 815.0], [760.0, 480.0]] {
+                let ctx = egui::Context::default();
+                let mut app = test_app(
+                    crate::shortcuts::ShortcutState {
+                        registered: true,
+                        ..Default::default()
+                    },
+                    tmp.clone(),
+                );
+                app.settings_tab = SettingsTab::Audio;
+                app.draft.audio.set_mode(mode);
+                app.audio_devices.system = vec![(long_sys_id.into(), long_sys_name.into())];
+                app.draft.audio.system_device = Some(long_sys_id.into());
+                app.draft.audio.mic_device = Some(long_missing_mic.into());
+
+                let w = settings_width(&mut app, &ctx, size);
+                assert!(
+                    w <= SETTINGS_WIDTH + 1.0,
+                    "{mode:?}, {size:?}: панель настроек {w:.0} px вместо {SETTINGS_WIDTH}"
+                );
+            }
+        }
     }
 }
