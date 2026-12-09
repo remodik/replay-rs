@@ -106,15 +106,7 @@ pub fn start_blocking(restore_token: Option<&str>) -> Result<ScreenCastSession> 
 // ------------------------------------------------------------- токен на диске
 
 fn token_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_default()
-                .join(".config")
-        });
-    dir.join("replay-rs").join("restore-token")
+    crate::config::config_dir().join("restore-token")
 }
 
 pub fn load_token() -> Option<String> {
@@ -124,16 +116,93 @@ pub fn load_token() -> Option<String> {
 }
 
 pub fn save_token(token: &str) -> Result<()> {
-    let path = token_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("не удалось создать {}", dir.display()))?;
+    save_token_to(&token_path(), token)
+}
+
+/// Атомарно записывает `restore-token` с правами `0o600` (только владелец).
+fn save_token_to(path: &std::path::Path, token: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let dir = path
+        .parent()
+        .with_context(|| format!("у {} нет каталога", path.display()))?;
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("не удалось создать {}", dir.display()))?;
+
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = dir.join(tmp_name);
+
+    let written = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("не удалось создать {}", tmp.display()))?;
+        // Явно затягиваем права даже если временный файл уже существовал.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("не удалось выставить права {}", tmp.display()))?;
+        file.write_all(token.as_bytes())
+            .with_context(|| format!("не удалось записать {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("не удалось сбросить на диск {}", tmp.display()))?;
+        drop(file);
+        std::fs::rename(&tmp, path).with_context(|| {
+            format!(
+                "не удалось заменить {} на {}",
+                path.display(),
+                tmp.display()
+            )
+        })
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::write(&path, token).with_context(|| format!("не удалось записать {}", path.display()))
+    written
 }
 
 /// Токен протух (экран отключили, разрешение отозвали) — забываем его,
 /// следующий запуск снова покажет диалог.
 pub fn forget_token() {
     let _ = std::fs::remove_file(token_path());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn token_path_uses_config_dir() {
+        assert_eq!(
+            token_path(),
+            crate::config::config_dir().join("restore-token")
+        );
+    }
+
+    #[test]
+    fn save_token_is_atomic_and_sets_0600_mode() {
+        let dir = std::env::temp_dir().join(format!("replay-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("restore-token");
+
+        // Существующий файл с более широкими правами должен замениться файлом 0o600.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        save_token_to(&path, "secret-token").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret-token");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "права restore-token должны быть 0o600");
+        assert!(
+            !dir.join("restore-token.tmp").exists(),
+            "временный файл остался после записи токена"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
