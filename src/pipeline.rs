@@ -154,10 +154,11 @@ pub fn audio_description(
             // `level` после громкости показывает то, что реально попадёт в клип.
             parts.push(format!(
                 "bin.( name={name} {desc} ) ! audioconvert ! audioresample \
-                 ! {AUDIO_CAPS} ! volume volume={volume} \
+                 ! {AUDIO_CAPS} ! volume name={vol} volume={volume} \
                  ! level name={level} interval={interval} post-messages=true ! {mix}.",
                 desc = sources.get(source),
                 name = source.element_name(),
+                vol = source.volume_name(),
                 volume = cfg.audio.volume(source),
                 level = source.level_name(),
                 interval = crate::audio::LEVEL_INTERVAL_NS,
@@ -165,6 +166,90 @@ pub fn audio_description(
         }
     }
     Some(parts.join(" "))
+}
+
+/// Применяет актуальные громкости `vol_sys` / `vol_mic` к запущенному конвейеру
+/// без остановки и пересборки.
+pub fn apply_volumes(pipeline: &gst::Pipeline, cfg: &Config) {
+    for source in AudioSource::ALL {
+        let name = source.volume_name();
+        if let Some(el) = pipeline.by_name(&name) {
+            let vol = cfg.audio.volume(source).clamp(0.0, 2.0);
+            el.set_property("volume", vol);
+            log::debug!("громкость {name} обновлена на лету: {vol:.2}");
+        }
+    }
+}
+
+/// Ошибка при назначении выбранного аудиоустройства на элемент источника.
+///
+/// Выделена в отдельный тип, чтобы `service` отнёс её к конкретному
+/// `AudioSource` (`SourceFailed`) и продолжил запись видео без этого источника.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceError {
+    pub source: AudioSource,
+    pub reason: String,
+}
+
+impl std::fmt::Display for AudioDeviceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.source.label(), self.reason)
+    }
+}
+
+impl std::error::Error for AudioDeviceError {}
+
+/// Назначает выбранные в настройках аудиоустройства (`system_device` / `mic_device`)
+/// через GObject `set_property("device", id)` уже после сборки конвейера.
+///
+/// Идентификаторы устройств не подставляются в строку `gst::parse::launch`,
+/// поэтому пробелы, кавычки, скобки, двоеточия и `!` в имени устройства безопасны.
+pub fn apply_audio_devices(pipeline: &gst::Pipeline, cfg: &Config) -> Result<()> {
+    for source in AudioSource::ALL {
+        let Some(id) = cfg.audio.device(source) else {
+            continue;
+        };
+        let name = source.element_name();
+        let Some(bin_el) = pipeline.by_name(&name) else {
+            continue;
+        };
+        if id.trim().is_empty() || id.contains('\0') {
+            return Err(AudioDeviceError {
+                source,
+                reason: "некорректный идентификатор устройства".into(),
+            }
+            .into());
+        }
+        let Ok(bin) = bin_el.downcast::<gst::Bin>() else {
+            return Err(AudioDeviceError {
+                source,
+                reason: format!("элемент {name} не является bin"),
+            }
+            .into());
+        };
+        let mut applied = false;
+        let mut iter = bin.iterate_recurse();
+        while let Ok(Some(el)) = iter.next() {
+            let supports_device = el.find_property("device").is_some_and(|p| {
+                p.flags().contains(gst::glib::ParamFlags::WRITABLE)
+                    && p.value_type() == String::static_type()
+            });
+            if supports_device {
+                el.set_property("device", id);
+                log::debug!("устройство {name} выставлено: {id}");
+                applied = true;
+                break;
+            }
+        }
+        if !applied {
+            return Err(AudioDeviceError {
+                source,
+                reason: format!("источник {name} не поддерживает выбор устройства"),
+            }
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Собирает конвейер захвата поверх готового описания источника.
@@ -229,9 +314,13 @@ pub fn build_pipeline_for(
     let desc = build_description(cfg, enc, source_desc, audio);
     log::debug!("pipeline: {desc}");
     let element = gst::parse::launch(&desc).context("не удалось собрать конвейер захвата")?;
-    element
+    let pipeline = element
         .downcast::<gst::Pipeline>()
-        .map_err(|_| anyhow::anyhow!("parse::launch вернул не Pipeline"))
+        .map_err(|_| anyhow::anyhow!("parse::launch вернул не Pipeline"))?;
+    if audio.is_some() {
+        apply_audio_devices(&pipeline, cfg)?;
+    }
+    Ok(pipeline)
 }
 
 /// Подключает appsink конвейера к кольцевому буферу.
@@ -496,9 +585,43 @@ mod audio_desc_tests {
                 for s in &t.sources {
                     let bin = p.by_name(&s.element_name()).expect("нет bin источника");
                     assert_eq!(AudioSource::owning(bin.upcast_ref()), Some(*s), "{mode:?}");
+                    assert!(
+                        p.by_name(&s.volume_name()).is_some(),
+                        "{mode:?}: нет элемента {}",
+                        s.volume_name()
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn apply_volumes_updates_named_elements_in_place() {
+        gst::init().unwrap();
+        let Some(codec) = crate::audio::choose_codec(crate::audio::CodecPreference::Auto).codec()
+        else {
+            return;
+        };
+        let mut cfg = Config::default();
+        cfg.audio.set_mode(AudioMode::Separate);
+        cfg.audio.system_volume = 0.5;
+        cfg.audio.mic_volume = 1.25;
+        let desc = audio_description(&cfg.audio.track_plan(&[]), &cfg, codec, &sources()).unwrap();
+        let p = gst::parse::launch(&desc)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+
+        let sys_vol = p.by_name("vol_sys").expect("нет vol_sys");
+        let mic_vol = p.by_name("vol_mic").expect("нет vol_mic");
+        assert!((sys_vol.property::<f64>("volume") - 0.5).abs() < 1e-6);
+        assert!((mic_vol.property::<f64>("volume") - 1.25).abs() < 1e-6);
+
+        cfg.audio.system_volume = 0.2;
+        cfg.audio.mic_volume = 1.8;
+        apply_volumes(&p, &cfg);
+        assert!((sys_vol.property::<f64>("volume") - 0.2).abs() < 1e-6);
+        assert!((mic_vol.property::<f64>("volume") - 1.8).abs() < 1e-6);
     }
 
     /// Независимые дорожки не встречаются ни в одном микшере.
@@ -524,5 +647,87 @@ mod audio_desc_tests {
         assert!(mic_tail.contains("amix_mic."));
         assert!(!sys_tail[..sys_tail.find("amix_sys.").unwrap()].contains("amix_mic"));
         assert_eq!(desc.matches("appsink").count(), 2);
+    }
+
+    #[test]
+    fn device_ids_are_never_interpolated_and_are_applied_via_gobject_property() {
+        gst::init().unwrap();
+        let tricky_sys = "alsa_output:0 (USB \"DAC\" ! Pro).monitor";
+        let tricky_mic = "{0.0.1.00000000}.{mic: \"quoted\" (1) ! test}";
+
+        let mut cfg = Config::default();
+        cfg.audio.set_mode(AudioMode::Separate);
+        cfg.audio.system_device = Some(tricky_sys.into());
+        cfg.audio.mic_device = Some(tricky_mic.into());
+
+        // Строка конвейера никогда не содержит пользовательские ID устройств.
+        let desc = audio_description(
+            &cfg.audio.track_plan(&[]),
+            &cfg,
+            crate::audio::AudioCodec::Opus,
+            &AudioSources::default(),
+        )
+        .unwrap();
+        assert!(!desc.contains(tricky_sys), "{desc}");
+        assert!(!desc.contains(tricky_mic), "{desc}");
+
+        // Если на платформе есть штатный элемент источника (pulsesrc / wasapi2src),
+        // проверяем выставление свойства `device` с пробелами, кавычками, скобками и `!`.
+        let src_factory = if cfg!(windows) {
+            "wasapi2src"
+        } else {
+            "pulsesrc"
+        };
+        if gst::ElementFactory::find(src_factory).is_some() {
+            let p = gst::parse::launch(&format!(
+                "bin.( name=src_sys {src_factory} name=inner_sys ) ! fakesink \
+                 bin.( name=src_mic {src_factory} name=inner_mic ) ! fakesink"
+            ))
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            apply_audio_devices(&p, &cfg).unwrap();
+            let inner_sys = p.by_name("inner_sys").unwrap();
+            let inner_mic = p.by_name("inner_mic").unwrap();
+            assert_eq!(
+                inner_sys.property::<Option<String>>("device").as_deref(),
+                Some(tricky_sys)
+            );
+            assert_eq!(
+                inner_mic.property::<Option<String>>("device").as_deref(),
+                Some(tricky_mic)
+            );
+        }
+    }
+
+    #[test]
+    fn apply_audio_devices_reports_typed_error_for_invalid_id_or_unsupported_source() {
+        gst::init().unwrap();
+        let p = gst::parse::launch("bin.( name=src_mic audiotestsrc ) ! fakesink")
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+
+        // Невалидный ID (с NUL) -> AudioDeviceError для Mic.
+        let mut cfg_bad = Config::default();
+        cfg_bad.audio.mic_device = Some("bad\0dev".into());
+        let err = apply_audio_devices(&p, &cfg_bad).unwrap_err();
+        let dev_err = err
+            .downcast_ref::<AudioDeviceError>()
+            .expect("должна быть AudioDeviceError");
+        assert_eq!(dev_err.source, AudioSource::Mic);
+
+        // Элемент без свойства `device` -> AudioDeviceError для Mic.
+        let mut cfg_unsupported = Config::default();
+        cfg_unsupported.audio.mic_device = Some("some_mic".into());
+        let err = apply_audio_devices(&p, &cfg_unsupported).unwrap_err();
+        let dev_err = err
+            .downcast_ref::<AudioDeviceError>()
+            .expect("должна быть AudioDeviceError");
+        assert_eq!(dev_err.source, AudioSource::Mic);
+
+        // Если устройство не выбрано (None), всё проходит без ошибки.
+        let cfg_default = Config::default();
+        apply_audio_devices(&p, &cfg_default).unwrap();
     }
 }
