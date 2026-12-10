@@ -342,9 +342,11 @@ pub fn attach_sink(pipeline: &gst::Pipeline, ring: SharedBuffer) -> Result<()> {
                     }
                 }
                 let gbuf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                let Some(pts) = running_time(&sample, gbuf) else {
+                    return Ok(gst::FlowSuccess::Ok);
+                };
                 let map = gbuf.map_readable().map_err(|_| gst::FlowError::Error)?;
 
-                let pts = running_time(&sample, gbuf);
                 // Кадр без флага DELTA_UNIT — опорный, с него можно начинать клип.
                 let keyframe = !gbuf.flags().contains(gst::BufferFlags::DELTA_UNIT);
 
@@ -390,8 +392,10 @@ pub fn attach_audio_sink(pipeline: &gst::Pipeline, audio: SharedAudio) -> Result
                     }
                 }
                 let gbuf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                let Some(pts) = running_time(&sample, gbuf) else {
+                    return Ok(gst::FlowSuccess::Ok);
+                };
                 let map = gbuf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                let pts = running_time(&sample, gbuf);
                 // Каждый аудиокадр самодостаточен, поэтому keyframe=true.
                 audio
                     .buffer
@@ -432,22 +436,46 @@ pub fn level_peak(msg: &gst::MessageRef) -> Option<(AudioSource, f32)> {
 /// кадров. Звуковые кодировщики так не делают, и сырые PTS двух веток
 /// оказываются в разных системах отсчёта. Сегмент этот сдвиг знает, поэтому
 /// running time у видео и звука совпадает.
-fn running_time(sample: &gst::Sample, buffer: &gst::BufferRef) -> i64 {
-    sample
-        .segment()
-        .and_then(|seg| seg.downcast_ref::<gst::ClockTime>().cloned())
-        .and_then(|seg| buffer.pts().and_then(|pts| seg.to_running_time(pts)))
-        .map(|t| t.nseconds() as i64)
-        .unwrap_or_else(monotonic_ns)
-}
-
-fn monotonic_ns() -> i64 {
-    gst::glib::monotonic_time() * 1000
+fn running_time(sample: &gst::Sample, buffer: &gst::BufferRef) -> Option<i64> {
+    let segment = sample.segment()?.downcast_ref::<gst::ClockTime>()?;
+    let pts = buffer.pts()?;
+    // Пакет до начала сегмента (например, AAC priming) остаётся на общей
+    // шкале. Метка часов системы сломала бы порядок кадров в кольцевом буфере.
+    match segment.to_running_time_full(pts)? {
+        gst::Signed::Positive(time) => i64::try_from(time.nseconds()).ok(),
+        gst::Signed::Negative(time) => i64::try_from(time.nseconds()).ok().map(|ns| -ns),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preroll_buffer_uses_signed_pipeline_running_time() {
+        gst::init().unwrap();
+        let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        segment.set_start(gst::ClockTime::from_mseconds(20));
+        let mut buffer = gst::Buffer::new();
+        buffer
+            .get_mut()
+            .unwrap()
+            .set_pts(gst::ClockTime::from_mseconds(5));
+        let sample = gst::Sample::builder()
+            .segment(&segment)
+            .buffer(&buffer)
+            .build();
+
+        assert_eq!(running_time(&sample, &buffer), Some(-15_000_000));
+
+        let mut buffer = gst::Buffer::new();
+        assert_eq!(running_time(&sample, &buffer), None);
+        buffer
+            .get_mut()
+            .unwrap()
+            .set_pts(gst::ClockTime::from_mseconds(40));
+        assert_eq!(running_time(&sample, &buffer), Some(20_000_000));
+    }
 
     fn spec(element: &str) -> EncoderSpec {
         gst::init().unwrap();
