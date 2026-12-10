@@ -401,10 +401,10 @@ impl Config {
             self.audio.mic_volume = self.audio.mic_volume.clamp(0.0, 2.0);
         }
         for dev in [&mut self.audio.system_device, &mut self.audio.mic_device] {
-            if dev
+            let invalid = dev
                 .as_deref()
-                .is_some_and(|s| s.trim().is_empty() || s.contains('\0'))
-            {
+                .is_some_and(|s| s.trim().is_empty() || s.contains('\0'));
+            if invalid {
                 *dev = None;
             }
         }
