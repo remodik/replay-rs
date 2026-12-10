@@ -52,6 +52,7 @@ fn request(input: &Path, start: f64, end: f64, mode: TrimMode) -> TrimRequest {
         encoder: None,
         mix_audio: None,
         max_height: None,
+        max_bytes: None,
     }
 }
 
@@ -341,9 +342,8 @@ fn mix_audio_downmixes_two_tracks_in_fast_and_precise_modes() {
     let dir = temp_dir("mix");
     let clip = two_track_clip(&dir);
 
-    for (mode, expected_start, expected_dur) in
-        [(TrimMode::Fast, 3.0, 4.2), (TrimMode::Precise, 3.5, 3.7)]
-    {
+    let cases = [(TrimMode::Fast, 3.0, 4.2), (TrimMode::Precise, 3.5, 3.7)];
+    for (mode, expected_start, expected_dur) in cases {
         // Обе дорожки по 1.0 -> в единственной дорожке слышны оба тона (440 + 880).
         let mut req = request(&clip, 3.5, 7.2, mode);
         req.mix_audio = Some(AudioMix {
@@ -575,6 +575,175 @@ fn precise_trim_scales_height_preserving_aspect_and_even_size() {
     let info_keep = media::probe(&out_keep.output).unwrap();
     let v_keep = info_keep.video().unwrap();
     assert_eq!((v_keep.width, v_keep.height), (Some(320), Some(240)));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Строит сложный высокодинамичный клип с белым шумом (`pattern=snow`) и звуком.
+fn make_noisy_clip(path: &Path, seconds: u64, freqs: &[f64]) -> anyhow::Result<()> {
+    use gstreamer::prelude::*;
+    use replay_rs::config::Config;
+
+    let cfg = Config {
+        fps: 30,
+        gop: 1.0,
+        bitrate: 2500,
+        ..Config::default()
+    };
+    let enc =
+        replay_rs::encoders::resolve_bitrate_controlled(replay_rs::encoders::VideoCodec::H264)
+            .ok_or_else(|| anyhow::anyhow!("нет кодировщика H.264 с управлением битрейтом"))?;
+    let frames = seconds * 30;
+    let mut desc = format!(
+        "videotestsrc num-buffers={frames} pattern=snow ! video/x-raw,width=640,height=360,framerate=30/1 \
+         ! {conv} ! {enc} ! h264parse ! mp4mux name=mux faststart=true ! filesink name=out",
+        conv = enc.convert(),
+        enc = enc.encoder_desc(&cfg),
+    );
+    if !freqs.is_empty() {
+        let codec = replay_rs::audio::choose_codec(replay_rs::audio::CodecPreference::Auto)
+            .codec()
+            .ok_or_else(|| anyhow::anyhow!("нет кодировщика звука"))?;
+        let parser = codec
+            .parser()
+            .map(|p| format!("{p} ! "))
+            .unwrap_or_default();
+        let audio_bufs = (seconds * 48_000).div_ceil(1024);
+        for &freq in freqs {
+            desc.push_str(&format!(
+                " audiotestsrc freq={freq} num-buffers={audio_bufs} samplesperbuffer=1024 \
+                  ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! audioconvert ! {} ! {parser}mux.",
+                codec.encoder_desc(128)
+            ));
+        }
+    }
+    let pipeline = gst::parse::launch(&desc)?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow::anyhow!("не Pipeline"))?;
+    replay_rs::platform::set_file_location(&pipeline, "out", path)?;
+    pipeline.set_state(gst::State::Playing)?;
+    let bus = pipeline.bus().unwrap();
+    let msg = bus.timed_pop_filtered(
+        gst::ClockTime::from_seconds(120),
+        &[gst::MessageType::Eos, gst::MessageType::Error],
+    );
+    pipeline.set_state(gst::State::Null)?;
+    match msg.as_ref().map(|m| m.view()) {
+        Some(gst::MessageView::Eos(_)) => Ok(()),
+        Some(gst::MessageView::Error(e)) => anyhow::bail!("{} ({:?})", e.error(), e.debug()),
+        _ => anyhow::bail!("шумный клип не записался за 120 с"),
+    }
+}
+
+/// Проверка строгого соблюдения лимита размера:
+/// 1) `Original` (`max_bytes: None`) — 1 проход;
+/// 2) укладывается с 1-й попытки и регистрируется в реестре;
+/// 3) при перелёте в 1-м проходе срабатывает повторная подстройка и итог <= лимита;
+/// 4) невозможный лимит завершается ошибкой, не публикует файл и не оставляет `.part`.
+#[test]
+#[ignore = "нужны кодировщики H.264 и звука"]
+fn size_limit_enforces_actual_file_size_with_retries_and_clean_failure() {
+    gst::init().unwrap();
+    let dir = temp_dir("size-limit");
+    let clip = dir.join("replay_snow.mp4");
+    make_noisy_clip(&clip, 6, &[440.0]).expect("шумный клип");
+    let orig_bytes = std::fs::read(&clip).unwrap();
+
+    // 1) Original (без лимита): 1 попытка, регистрируется в реестре.
+    let mut orig_req = request(&clip, 0.5, 4.5, TrimMode::Precise);
+    orig_req.output = dir.join("out_original.mp4");
+    orig_req.max_bytes = None;
+    let p_orig = Arc::new(Progress::default());
+    let out_orig = trim::trim(&orig_req, &p_orig).expect("Original");
+    assert_eq!(p_orig.attempt_info(), (1, 1));
+    assert!(replay_rs::saver::is_managed_clip(&out_orig.output));
+
+    // 2) Щедрый лимит — укладывается с 1-й попытки.
+    let mut easy_req = request(&clip, 0.5, 4.5, TrimMode::Precise);
+    easy_req.output = dir.join("out_easy.mp4");
+    easy_req.bitrate_kbps = 800;
+    easy_req.max_bytes = Some(2_000_000);
+    let p_easy = Arc::new(Progress::default());
+    let out_easy = trim::trim(&easy_req, &p_easy).expect("укладывается с 1-й попытки");
+    assert_eq!(p_easy.attempt_info().0, 1);
+    assert!(std::fs::metadata(&out_easy.output).unwrap().len() <= 2_000_000);
+    assert!(replay_rs::saver::is_managed_clip(&out_easy.output));
+
+    // 3) Жёсткий лимит с завышенным начальным битрейтом на шумном видео:
+    // 1-я попытка (2500 кбит/с на 4 с ≈ 1.3 МБ) гарантированно перелетит 320 КБ,
+    // а повторная подстройка должна уложить итог <= 320 КБ.
+    let mut retry_req = request(&clip, 0.5, 4.5, TrimMode::Precise);
+    retry_req.output = dir.join("out_retry.mp4");
+    retry_req.bitrate_kbps = 2500;
+    retry_req.audio_bitrate_kbps = 128;
+    retry_req.max_bytes = Some(320_000);
+    let p_retry = Arc::new(Progress::default());
+    let out_retry = trim::trim(&retry_req, &p_retry).expect("повторная подстройка под лимит");
+    let final_size = std::fs::metadata(&out_retry.output).unwrap().len();
+    assert!(
+        final_size <= 320_000,
+        "итоговый размер {final_size} превысил лимит 320000"
+    );
+    assert!(
+        p_retry.attempt_info().0 >= 2,
+        "ожидался повторный проход, попытка: {:?}",
+        p_retry.attempt_info()
+    );
+    assert!(replay_rs::saver::is_managed_clip(&out_retry.output));
+    assert!(!replay_rs::saver::part_path(&retry_req.output).exists());
+
+    // 4) Невозможный лимит (15 КБ для 4 с клипа): явная ошибка, файла и `.part` нет.
+    let mut impossible = request(&clip, 0.5, 4.5, TrimMode::Precise);
+    impossible.output = dir.join("out_impossible.mp4");
+    impossible.bitrate_kbps = 500;
+    impossible.max_bytes = Some(15_000);
+    let p_imp = Arc::new(Progress::default());
+    let err = trim::trim(&impossible, &p_imp).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("не удалось уложить экспорт в лимит"), "{msg}");
+    assert!(!impossible.output.exists());
+    assert!(!replay_rs::saver::part_path(&impossible.output).exists());
+
+    // Оригинал остался полностью нетронутым.
+    assert_eq!(std::fs::read(&clip).unwrap(), orig_bytes);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Лимит размера корректно работает с 0, 1 и 2 звуковыми дорожками (со сведением и без).
+#[test]
+#[ignore = "нужны кодировщики H.264 и звука"]
+fn size_limit_handles_zero_one_and_two_audio_tracks() {
+    gst::init().unwrap();
+    let dir = temp_dir("size-audio");
+
+    for (tag, freqs, mix) in [
+        ("0tracks", &[][..], false),
+        ("1track", &[440.0][..], false),
+        ("2tracks_sep", &[440.0, 880.0][..], false),
+        ("2tracks_mix", &[440.0, 880.0][..], true),
+    ] {
+        let clip = dir.join(format!("src_{tag}.mp4"));
+        make_noisy_clip(&clip, 4, freqs).expect(tag);
+        let mut req = request(&clip, 0.5, 3.5, TrimMode::Fast);
+        req.output = dir.join(format!("out_{tag}.mp4"));
+        req.bitrate_kbps = 2000;
+        req.audio_bitrate_kbps = 128;
+        req.mix_audio = mix.then(AudioMix::default);
+        req.max_bytes = Some(350_000);
+
+        let out = trim::trim(&req, &Arc::new(Progress::default()))
+            .unwrap_or_else(|e| panic!("{tag}: {e:#}"));
+        let size = std::fs::metadata(&out.output).unwrap().len();
+        assert!(size <= 350_000, "{tag}: размер {size} > 350000");
+        let expected_audio = if mix && freqs.len() >= 2 {
+            1
+        } else {
+            freqs.len()
+        };
+        assert_eq!(out.audio_tracks, expected_audio, "{tag}");
+        assert!(replay_rs::saver::is_managed_clip(&out.output), "{tag}");
+    }
 
     std::fs::remove_dir_all(&dir).ok();
 }

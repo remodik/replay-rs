@@ -62,6 +62,7 @@ enum PlayerHotkey {
 
 pub struct PlayerView {
     pub path: PathBuf,
+    _clip_guard: crate::saver::ClipGuard,
     state: State,
     texture: Option<egui::TextureHandle>,
     volume: f64,
@@ -91,6 +92,7 @@ pub struct PlayerView {
 impl PlayerView {
     /// Начинает открывать клип в фоне.
     pub fn open(path: &Path, ctx: &egui::Context) -> Self {
+        let clip_guard = crate::saver::protect_clip(path);
         let (tx, rx) = mpsc::channel();
         let p = path.to_path_buf();
         let repaint = ctx.clone();
@@ -108,6 +110,7 @@ impl PlayerView {
         };
         Self {
             path: path.to_path_buf(),
+            _clip_guard: clip_guard,
             state,
             texture: None,
             volume: 1.0,
@@ -274,10 +277,8 @@ impl PlayerView {
             ui.separator();
             ui.label("Громкость");
             ui.spacing_mut().slider_width = 110.0;
-            if ui
-                .add(egui::Slider::new(&mut self.volume, 0.0..=1.5).show_value(false))
-                .changed()
-            {
+            let slider = ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.5).show_value(false));
+            if slider.changed() {
                 player.set_volume(self.volume);
             }
             let tracks = player.audio_tracks();
@@ -561,11 +562,10 @@ impl PlayerView {
         let mut action = None;
         let mut preview = None;
         ui.horizontal_wrapped(|ui| {
-            if ui
+            let preview_btn = ui
                 .add_enabled(selected > 0.05 && !busy, egui::Button::new("Предпросмотр"))
-                .on_hover_text("Проиграть выбранный фрагмент")
-                .clicked()
-            {
+                .on_hover_text("Проиграть выбранный фрагмент");
+            if preview_btn.clicked() {
                 preview = Some((actual_start.unwrap_or(self.start), self.end));
             }
             if busy {
@@ -576,19 +576,20 @@ impl PlayerView {
                             .store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
-            } else if ui
-                .add_enabled(selected > 0.05, egui::Button::new("Сохранить фрагмент"))
-                .on_hover_text("Новый файл рядом с оригиналом; оригинал не меняется")
-                .clicked()
-            {
-                action = Some(self.start_export(
-                    bitrate,
-                    audio_bitrate,
-                    encoder.clone(),
-                    actual_start,
-                    audio_tracks,
-                    source_size,
-                ));
+            } else {
+                let save_btn = ui
+                    .add_enabled(selected > 0.05, egui::Button::new("Сохранить фрагмент"))
+                    .on_hover_text("Новый файл рядом с оригиналом; оригинал не меняется");
+                if save_btn.clicked() {
+                    action = Some(self.start_export(
+                        bitrate,
+                        audio_bitrate,
+                        encoder.clone(),
+                        actual_start,
+                        audio_tracks,
+                        source_size,
+                    ));
+                }
             }
         });
         ui.add(
@@ -610,10 +611,15 @@ impl PlayerView {
                 .progress
                 .done_ns
                 .load(std::sync::atomic::Ordering::Relaxed);
-            ui.add(
-                egui::ProgressBar::new(export_progress_fraction(done_ns, e.total))
-                    .show_percentage(),
-            );
+            let (attempt, max_attempts) = e.progress.attempt_info();
+            let mut bar = egui::ProgressBar::new(export_progress_fraction(done_ns, e.total))
+                .show_percentage();
+            if attempt > 1 {
+                bar = bar.text(format!(
+                    "Попытка {attempt} из {max_attempts} — сжимаю под лимит…"
+                ));
+            }
+            ui.add(bar);
         }
         action
     }
@@ -666,6 +672,7 @@ impl PlayerView {
             encoder,
             mix_audio,
             max_height,
+            max_bytes: self.size_preset.target_bytes(),
         };
         let progress = Arc::new(Progress::default());
         let (tx, rx) = mpsc::channel();
@@ -1067,21 +1074,21 @@ fn hotkey_from_events(
     is_exporting: bool,
 ) -> Option<PlayerHotkey> {
     for ev in events {
-        if let egui::Event::Key {
+        let egui::Event::Key {
             key,
             physical_key,
             pressed: true,
             repeat,
             modifiers: ev_mods,
         } = ev
-        {
-            let hk = map_player_hotkey(*key, *ev_mods, is_exporting).or_else(|| {
-                physical_key.and_then(|pk| map_player_hotkey(pk, *ev_mods, is_exporting))
-            });
-            if let Some(hk) = hk {
-                if !*repeat || matches!(hk, PlayerHotkey::SeekDelta(_)) {
-                    return Some(hk);
-                }
+        else {
+            continue;
+        };
+        let hk = map_player_hotkey(*key, *ev_mods, is_exporting)
+            .or_else(|| physical_key.and_then(|pk| map_player_hotkey(pk, *ev_mods, is_exporting)));
+        if let Some(hk) = hk {
+            if !*repeat || matches!(hk, PlayerHotkey::SeekDelta(_)) {
+                return Some(hk);
             }
         }
     }

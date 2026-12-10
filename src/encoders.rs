@@ -197,6 +197,19 @@ impl EncoderSpec {
         }
     }
 
+    /// Поддерживает ли кодировщик управление целевым битрейтом.
+    ///
+    /// `VaApiLowPower` работает только в режиме постоянного квантователя (CQP)
+    /// и игнорирует `bitrate`; неизвестные ручные программные элементы также не
+    /// получают параметра битрейта.
+    pub fn supports_bitrate_control(&self) -> bool {
+        match self.backend {
+            Backend::VaApiLowPower => false,
+            Backend::Software => !self.properties(&Config::default()).is_empty(),
+            _ => true,
+        }
+    }
+
     /// Свойства кодировщика под настройки.
     ///
     /// Везде: битрейт, расстояние между ключевыми кадрами в кадрах и
@@ -693,10 +706,10 @@ pub fn probe(spec: &EncoderSpec) -> ProbeOutcome {
         return ProbeOutcome::InitFailed("parse::launch вернул не Pipeline".into());
     };
     let frames = Arc::new(AtomicUsize::new(0));
-    if let Some(pad) = pipeline
+    let pad = pipeline
         .by_name("probe_sink")
-        .and_then(|s| s.static_pad("sink"))
-    {
+        .and_then(|s| s.static_pad("sink"));
+    if let Some(pad) = pad {
         let f = frames.clone();
         pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
             f.fetch_add(1, Ordering::Relaxed);
@@ -878,6 +891,18 @@ pub fn resolve_quick(cfg: &Config) -> Option<EncoderSpec> {
             ok.into_iter().next()
         }
     }
+}
+
+/// Выбирает лучший доступный кодировщик для `codec`, поддерживающий управление
+/// битрейтом (исключая, например, CQP-only `VaApiLowPower`).
+pub fn resolve_bitrate_controlled(codec: VideoCodec) -> Option<EncoderSpec> {
+    let mut ok: Vec<EncoderSpec> = candidates()
+        .into_iter()
+        .filter(|s| s.codec == codec && s.supports_bitrate_control())
+        .filter(|s| gst::ElementFactory::find(&s.element).is_some())
+        .collect();
+    ok.sort_by_key(|s| s.priority());
+    ok.into_iter().next()
 }
 
 /// Таблица для `--list-encoders`.
@@ -1201,5 +1226,17 @@ mod tests {
             va_scaled.contains("width=854,height=480,pixel-aspect-ratio=1/1"),
             "{va_scaled}"
         );
+    }
+
+    #[test]
+    fn supports_bitrate_control_filters_cqp_and_unknown_elements() {
+        gst::init().unwrap();
+        assert!(spec("x264enc").supports_bitrate_control());
+        assert!(spec("openh264enc").supports_bitrate_control());
+        assert!(spec("vah264enc").supports_bitrate_control());
+        assert!(!spec("vah264lpenc").supports_bitrate_control());
+        assert!(!spec("vah265lpenc").supports_bitrate_control());
+        let unknown = custom_spec("my_unknown_enc", VideoCodec::H264).unwrap();
+        assert!(!unknown.supports_bitrate_control());
     }
 }

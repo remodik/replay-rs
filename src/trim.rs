@@ -16,7 +16,7 @@
 //!   синхронность сохраняется: шкала у дорожек общая.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
@@ -77,8 +77,18 @@ impl SizePreset {
     }
 }
 
-/// Минимальный видеобитрейт при сжатии под лимит, кбит/с.
+/// Минимальный видеобитрейт для первичного планирования пресета, кбит/с.
 pub const MIN_VIDEO_BITRATE_KBPS: u32 = 300;
+/// Максимальное число попыток уложить экспорт в заданный лимит размера.
+pub const MAX_SIZE_ATTEMPTS: u32 = 4;
+/// Минимальный видеобитрейт при повторных попытках сжатия (пол качества), кбит/с.
+pub const MIN_RETRY_VIDEO_BITRATE_KBPS: u32 = 150;
+/// Минимальный аудиобитрейт на дорожку при повторных попытках сжатия, кбит/с.
+pub const MIN_RETRY_AUDIO_BITRATE_KBPS: u32 = 48;
+/// Минимальная высота видео при ступенчатом снижении разрешения на повторах.
+const MIN_RETRY_HEIGHT: u32 = 240;
+/// Дополнительный запас при пересчёте битрейта после превышения лимита.
+const RETRY_SAFETY_FACTOR: f64 = 0.88;
 /// Доля целевого размера, отводимая под медиапотоки (~10% запаса на MP4 `moov` и VBR).
 const BUDGET_OVERHEAD_FACTOR: f64 = 0.90;
 /// Ниже этого видеобитрейта уменьшаем высоту до 720p (если исходник выше).
@@ -233,6 +243,12 @@ pub struct TrimRequest {
     /// Применяется, только если исходник выше указанной высоты; пропорции и
     /// чётность сторон сохраняются.
     pub max_height: Option<u32>,
+    /// Строгий лимит размера итогового файла в байтах (`None` для `SizePreset::Original`).
+    ///
+    /// Если задан, результат проверяется после записи `.part`; при превышении
+    /// выполняются ограниченные повторные проходы с понижением битрейта и
+    /// разрешения. Если уложиться невозможно, итоговый файл не публикуется.
+    pub max_bytes: Option<u64>,
 }
 
 /// Фактический результат: границы могут отличаться от запрошенных.
@@ -247,9 +263,22 @@ pub struct TrimOutcome {
 /// Прогресс и отмена — разделяются между потоком экспорта и окном.
 #[derive(Debug, Default)]
 pub struct Progress {
-    /// Сколько наносекунд диапазона уже обработано.
+    /// Сколько наносекунд диапазона уже обработано в текущей попытке.
     pub done_ns: AtomicU64,
     pub cancel: AtomicBool,
+    /// Номер текущей попытки (1-индексация; 0 до запуска).
+    pub attempt: AtomicU32,
+    /// Максимальное число попыток (0 до запуска).
+    pub max_attempts: AtomicU32,
+}
+
+impl Progress {
+    /// Возвращает `(текущая_попытка, максимум_попыток)` с нижней границей `1`.
+    pub fn attempt_info(&self) -> (u32, u32) {
+        let cur = self.attempt.load(Ordering::Acquire).max(1);
+        let max = self.max_attempts.load(Ordering::Acquire).max(cur);
+        (cur, max)
+    }
 }
 
 /// Имя файла результата рядом с оригиналом.
@@ -426,11 +455,150 @@ fn resolve_mix_codec(info: &crate::media::MediaInfo) -> Result<AudioCodec> {
         .context("для сведения звуковых дорожек нужен avenc_aac или opusenc")
 }
 
+/// Параметры одной попытки перекодирования под лимит размера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryParams {
+    pub video_bitrate_kbps: u32,
+    pub audio_bitrate_kbps: u32,
+    pub max_height: Option<u32>,
+}
+
+/// Подбирает параметры для следующей попытки сжатия после превышения `max_bytes`.
+///
+/// Возвращает `None`, если файл уже укладывается в лимит либо достигнут пол
+/// качества (видеобитрейт, аудиобитрейт и разрешение дальше снижать нельзя).
+pub fn adjust_retry_params(
+    current: RetryParams,
+    actual_bytes: u64,
+    max_bytes: u64,
+    duration_secs: f64,
+    source_height: Option<u32>,
+    out_audio_tracks: usize,
+) -> Option<RetryParams> {
+    if actual_bytes <= max_bytes {
+        return None;
+    }
+
+    let ratio =
+        ((max_bytes as f64 / actual_bytes.max(1) as f64) * RETRY_SAFETY_FACTOR).clamp(0.15, 0.90);
+
+    let audio_bitrate_kbps = if out_audio_tracks == 0 {
+        0
+    } else if current.video_bitrate_kbps <= 600 || ratio < 0.75 {
+        if current.audio_bitrate_kbps > 96 {
+            96
+        } else if current.audio_bitrate_kbps > 64 {
+            64
+        } else if current.audio_bitrate_kbps > MIN_RETRY_AUDIO_BITRATE_KBPS {
+            MIN_RETRY_AUDIO_BITRATE_KBPS
+        } else {
+            current.audio_bitrate_kbps
+        }
+    } else {
+        current.audio_bitrate_kbps
+    };
+
+    let dur = if duration_secs.is_finite() && duration_secs > 0.0 {
+        duration_secs.max(0.1)
+    } else {
+        1.0
+    };
+    let scaled_vid = ((current.video_bitrate_kbps as f64) * ratio).floor() as u32;
+    let total_budget_kbps = (max_bytes as f64 * 0.85 * 8.0) / (dur * 1000.0);
+    let budget_vid = (total_budget_kbps - (audio_bitrate_kbps as f64 * out_audio_tracks as f64))
+        .max(0.0)
+        .floor() as u32;
+    let mut video_bitrate_kbps = scaled_vid.min(budget_vid).max(MIN_RETRY_VIDEO_BITRATE_KBPS);
+    if current.video_bitrate_kbps > MIN_RETRY_VIDEO_BITRATE_KBPS {
+        video_bitrate_kbps = video_bitrate_kbps.min(current.video_bitrate_kbps.saturating_sub(1));
+    } else {
+        video_bitrate_kbps = current.video_bitrate_kbps.min(MIN_RETRY_VIDEO_BITRATE_KBPS);
+    }
+
+    let effective_h = match (current.max_height, source_height) {
+        (Some(m), Some(s)) => Some(m.min(s)),
+        (Some(m), None) => Some(m),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    };
+    let low_bitrate =
+        video_bitrate_kbps <= 400 || current.video_bitrate_kbps <= MIN_RETRY_VIDEO_BITRATE_KBPS;
+    let desired_h = if low_bitrate {
+        match effective_h {
+            Some(h) if h > 720 => Some(720),
+            Some(h) if h > 480 => Some(480),
+            Some(h) if h > 360 => Some(360),
+            Some(h) if h > MIN_RETRY_HEIGHT => Some(MIN_RETRY_HEIGHT),
+            _ => current.max_height,
+        }
+    } else if video_bitrate_kbps < SCALE_480_THRESHOLD_KBPS {
+        source_height.is_none_or(|h| h > 480).then_some(480)
+    } else if video_bitrate_kbps < SCALE_720_THRESHOLD_KBPS {
+        source_height.is_none_or(|h| h > 720).then_some(720)
+    } else {
+        current.max_height
+    };
+    let max_height = match (current.max_height, desired_h) {
+        (Some(c), Some(d)) => Some(c.min(d)),
+        (Some(c), None) => Some(c),
+        (None, d) => d.filter(|&limit| source_height.is_none_or(|h| h > limit)),
+    };
+
+    let next = RetryParams {
+        video_bitrate_kbps,
+        audio_bitrate_kbps,
+        max_height,
+    };
+    (next != current).then_some(next)
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.2} МБ", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.1} КБ", bytes as f64 / 1_000.0)
+    } else {
+        format!("{bytes} Б")
+    }
+}
+
+/// RAII-страж для временного `.part`: гарантированно удаляет его при ошибке,
+/// отмене или панике, пока не будет явно снят после успешного `rename`.
+struct PartGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PartGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Режет клип. Блокирует поток — вызывать не из GUI.
 pub fn trim(req: &TrimRequest, progress: &Arc<Progress>) -> Result<TrimOutcome> {
+    if progress.cancel.load(Ordering::Acquire) {
+        bail!("отменено");
+    }
     if req.end <= req.start {
         bail!("конец диапазона раньше начала");
     }
+    // Защищаем исходник и целевой путь от авторотации на всё время экспорта.
+    let _input_guard = crate::saver::protect_clip(&req.input);
+    let _output_guard = crate::saver::protect_clip(&req.output);
+
     let info = crate::media::probe(&req.input)?;
     let video = info.video().context("в клипе нет видео")?.clone();
     for s in &info.streams {
@@ -440,9 +608,15 @@ pub fn trim(req: &TrimRequest, progress: &Arc<Progress>) -> Result<TrimOutcome> 
         }
     }
     let end = clamp_range(req.start, req.end, info.duration)?;
+    // Ограничение размера всегда требует перекодирования с управлением битрейтом.
+    let effective_mode = if req.max_bytes.is_some() {
+        TrimMode::Precise
+    } else {
+        req.mode
+    };
     // С ключевого кадра начинается и быстрый режим, и декодирование точного.
     let key = crate::media::keyframe_at_or_before(&req.input, req.start)?;
-    let start = match req.mode {
+    let start = match effective_mode {
         TrimMode::Fast => key,
         TrimMode::Precise => req.start,
     };
@@ -453,12 +627,16 @@ pub fn trim(req: &TrimRequest, progress: &Arc<Progress>) -> Result<TrimOutcome> 
         None => None,
     };
 
-    let venc = match req.mode {
+    let venc = match effective_mode {
         TrimMode::Fast => None,
         TrimMode::Precise => {
             let codec = video_codec(&video.media).context("неизвестный видеокодек")?;
+            let need_bitrate = req.max_bytes.is_some();
             let spec = match &req.encoder {
-                Some(s) if s.codec == codec => Some(s.clone()),
+                Some(s) if s.codec == codec && (!need_bitrate || s.supports_bitrate_control()) => {
+                    Some(s.clone())
+                }
+                _ if need_bitrate => crate::encoders::resolve_bitrate_controlled(codec),
                 // Автовыбор под кодек исходника явно: значение по умолчанию
                 // на Windows — x264enc, то есть H.264 при любом исходнике.
                 _ => crate::encoders::resolve_quick(&Config {
@@ -467,10 +645,15 @@ pub fn trim(req: &TrimRequest, progress: &Arc<Progress>) -> Result<TrimOutcome> 
                     ..Config::default()
                 }),
             };
-            Some(spec.with_context(|| format!("нет кодировщика {}", codec.label()))?)
+            let err_msg = if need_bitrate {
+                format!("нет кодировщика {} с управлением битрейтом", codec.label())
+            } else {
+                format!("нет кодировщика {}", codec.label())
+            };
+            Some(spec.context(err_msg)?)
         }
     };
-    if req.mode == TrimMode::Precise && mix_plan.is_none() {
+    if effective_mode == TrimMode::Precise && mix_plan.is_none() {
         for s in info.streams.iter().filter(|s| s.is_audio()) {
             let c = audio_codec(&s.media).context("неизвестный аудиокодек")?;
             let name = match c {
@@ -484,20 +667,57 @@ pub fn trim(req: &TrimRequest, progress: &Arc<Progress>) -> Result<TrimOutcome> 
     }
 
     let (expected_streams, expected_audio) = expected_output_counts(&info, mix_plan.is_some());
+    let max_attempts = if req.max_bytes.is_some() {
+        MAX_SIZE_ATTEMPTS
+    } else {
+        1
+    };
+    progress.max_attempts.store(max_attempts, Ordering::Release);
+
+    let duration_secs =
+        end.nseconds().saturating_sub(start.nseconds()) as f64 / crate::ringbuf::NS as f64;
+    let initial_audio = if expected_audio == 0 {
+        0
+    } else if req.audio_bitrate_kbps > 0 {
+        req.audio_bitrate_kbps
+    } else {
+        128
+    };
+    let mut params = RetryParams {
+        video_bitrate_kbps: req.bitrate_kbps.max(MIN_RETRY_VIDEO_BITRATE_KBPS),
+        audio_bitrate_kbps: initial_audio,
+        max_height: req.max_height,
+    };
 
     let part = crate::saver::part_path(&req.output);
-    let result = run(
-        req,
-        &info,
-        key,
-        start,
-        end,
-        venc.as_ref(),
-        mix_plan,
-        &part,
-        progress,
-    );
-    let result = result.and_then(|()| {
+    let mut part_guard = PartGuard::new(part.clone());
+
+    for attempt in 1..=max_attempts {
+        if progress.cancel.load(Ordering::Acquire) {
+            bail!("отменено");
+        }
+        progress.attempt.store(attempt, Ordering::Release);
+        progress.done_ns.store(0, Ordering::Release);
+        let _ = std::fs::remove_file(&part);
+
+        let mut attempt_req = req.clone();
+        attempt_req.mode = effective_mode;
+        attempt_req.bitrate_kbps = params.video_bitrate_kbps;
+        attempt_req.audio_bitrate_kbps = params.audio_bitrate_kbps;
+        attempt_req.max_height = params.max_height;
+
+        run(
+            &attempt_req,
+            &info,
+            key,
+            start,
+            end,
+            venc.as_ref(),
+            mix_plan,
+            &part,
+            progress,
+        )?;
+
         // Проверяем результат, а не верим конвейеру: число дорожек совпадает с ожидаемым.
         let got = crate::media::probe(&part).context("результат не читается")?;
         if got.streams.len() != expected_streams || got.audio_count() != expected_audio {
@@ -509,12 +729,58 @@ pub fn trim(req: &TrimRequest, progress: &Arc<Progress>) -> Result<TrimOutcome> 
                 expected_audio
             );
         }
-        std::fs::rename(&part, &req.output)
-            .with_context(|| format!("не удалось записать {}", req.output.display()))
-    });
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&part);
-        return Err(e);
+
+        if let Some(max_bytes) = req.max_bytes {
+            let actual_bytes = std::fs::metadata(&part)
+                .context("не удалось узнать размер результата")?
+                .len();
+            if actual_bytes <= max_bytes {
+                break;
+            }
+            let _ = std::fs::remove_file(&part);
+            if attempt == max_attempts {
+                bail!(
+                    "не удалось уложить экспорт в лимит {} за {} попыток (получилось {}): \
+                     сократите фрагмент или выберите другой пресет",
+                    format_bytes_human(max_bytes),
+                    max_attempts,
+                    format_bytes_human(actual_bytes),
+                );
+            }
+            match adjust_retry_params(
+                params,
+                actual_bytes,
+                max_bytes,
+                duration_secs,
+                video.height,
+                expected_audio,
+            ) {
+                Some(next) => params = next,
+                None => {
+                    bail!(
+                        "не удалось уложить экспорт в лимит {} (получилось {} даже на минимальных настройках): \
+                         сократите фрагмент или выберите другой пресет",
+                        format_bytes_human(max_bytes),
+                        format_bytes_human(actual_bytes),
+                    );
+                }
+            }
+        } else {
+            break;
+        }
+    }
+
+    if progress.cancel.load(Ordering::Acquire) {
+        bail!("отменено");
+    }
+    std::fs::rename(&part, &req.output)
+        .with_context(|| format!("не удалось записать {}", req.output.display()))?;
+    part_guard.disarm();
+    if let Err(e) = crate::saver::register_managed_clip(&req.output) {
+        eprintln!(
+            "replay-rs: не удалось зарегистрировать экспорт {}: {e:#}",
+            req.output.display()
+        );
     }
     Ok(TrimOutcome {
         output: req.output.clone(),
@@ -555,7 +821,7 @@ fn run(
     let activity = Arc::new(AtomicU64::new(0));
     let (fps, audio_bitrate) = resolve_precise_params(info, req);
     let cfg = Config {
-        bitrate: req.bitrate_kbps.max(MIN_VIDEO_BITRATE_KBPS),
+        bitrate: req.bitrate_kbps.max(MIN_RETRY_VIDEO_BITRATE_KBPS),
         fps,
         gop: 1.0,
         ..Config::default()
@@ -665,8 +931,8 @@ fn run(
         if progress.cancel.load(Ordering::Acquire) {
             break Err(anyhow::anyhow!("отменено"));
         }
-        if let Some(e) = failure.lock().expect("ошибка экспорта отравлена").take()
-        {
+        let failed = failure.lock().expect("ошибка экспорта отравлена").take();
+        if let Some(e) = failed {
             break Err(anyhow::anyhow!(e));
         }
         let done = progress.done_ns.load(Ordering::Relaxed);
@@ -1002,6 +1268,7 @@ mod tests {
             encoder: None,
             mix_audio: None,
             max_height: None,
+            max_bytes: None,
         };
         let info = MediaInfo {
             duration: Some(gst::ClockTime::from_seconds(10)),
@@ -1188,5 +1455,77 @@ mod tests {
         // Защита от нулей.
         assert_eq!(scaled_dimensions(0, 1080, 720), None);
         assert_eq!(scaled_dimensions(1920, 0, 720), None);
+    }
+
+    #[test]
+    fn adjust_retry_params_scales_down_and_stops_at_quality_floor() {
+        let start = RetryParams {
+            video_bitrate_kbps: 2800,
+            audio_bitrate_kbps: 128,
+            max_height: None,
+        };
+        // Уже в пределах лимита — повтор не нужен.
+        assert_eq!(
+            adjust_retry_params(start, 9_500_000, 10_000_000, 30.0, Some(1080), 1),
+            None
+        );
+
+        // Перелёт на 25% — битрейт снижается с запасом (~1971 кбит/с), включается 720p.
+        let p2 = adjust_retry_params(start, 12_500_000, 10_000_000, 30.0, Some(1080), 1)
+            .expect("должен предложить более компактные параметры");
+        assert!(p2.video_bitrate_kbps < start.video_bitrate_kbps);
+        assert_eq!(p2.max_height, Some(720));
+
+        // Повторный перелёт — битрейт падает ниже 1500 кбит/с и включается 480p.
+        let p3 = adjust_retry_params(p2, 12_500_000, 10_000_000, 30.0, Some(1080), 1)
+            .expect("должен снизить до 480p");
+        assert!(p3.video_bitrate_kbps < p2.video_bitrate_kbps);
+        assert_eq!(p3.max_height, Some(480));
+
+        // Итеративное снижение при невозможном лимите в конце концов упирается в пол и возвращает None.
+        let mut cur = RetryParams {
+            video_bitrate_kbps: 1000,
+            audio_bitrate_kbps: 128,
+            max_height: Some(720),
+        };
+        let mut steps = 0;
+        while let Some(next) = adjust_retry_params(cur, 5_000_000, 50_000, 60.0, Some(1080), 2) {
+            assert_ne!(next, cur);
+            assert!(next.video_bitrate_kbps <= cur.video_bitrate_kbps);
+            assert!(next.audio_bitrate_kbps <= cur.audio_bitrate_kbps);
+            cur = next;
+            steps += 1;
+            assert!(steps <= 10, "слишком много шагов снижения: {cur:?}");
+        }
+        assert_eq!(cur.video_bitrate_kbps, MIN_RETRY_VIDEO_BITRATE_KBPS);
+        assert_eq!(cur.audio_bitrate_kbps, MIN_RETRY_AUDIO_BITRATE_KBPS);
+        assert_eq!(cur.max_height, Some(MIN_RETRY_HEIGHT));
+    }
+
+    #[test]
+    fn part_guard_cleans_up_unless_disarmed() {
+        let dir = std::env::temp_dir().join(format!("replay-part-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mp4.part");
+        let b = dir.join("b.mp4.part");
+        std::fs::write(&a, b"tmp").unwrap();
+        std::fs::write(&b, b"keep").unwrap();
+        {
+            let _ga = PartGuard::new(a.clone());
+            let mut gb = PartGuard::new(b.clone());
+            gb.disarm();
+        }
+        assert!(!a.exists(), "PartGuard обязан удалить .part при Drop");
+        assert!(b.exists(), "снятый PartGuard не должен удалять файл");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_attempt_info_clamps_defaults_and_tracks_retries() {
+        let p = Progress::default();
+        assert_eq!(p.attempt_info(), (1, 1));
+        p.max_attempts.store(MAX_SIZE_ATTEMPTS, Ordering::Release);
+        p.attempt.store(2, Ordering::Release);
+        assert_eq!(p.attempt_info(), (2, MAX_SIZE_ATTEMPTS));
     }
 }

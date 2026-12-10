@@ -167,9 +167,8 @@ pub fn keyframe_at_or_before(path: &Path, t: gst::ClockTime) -> Result<gst::Cloc
             gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_FLUSH,
             move |_, info| {
                 if let Some(gst::PadProbeData::Event(e)) = &info.data {
-                    if e.type_() == gst::EventType::FlushStop
-                        && a.load(std::sync::atomic::Ordering::Acquire)
-                    {
+                    let armed = a.load(std::sync::atomic::Ordering::Acquire);
+                    if e.type_() == gst::EventType::FlushStop && armed {
                         *f.lock().expect("ключевой кадр отравлен") = Some(None);
                     }
                     return gst::PadProbeReturn::Ok;
