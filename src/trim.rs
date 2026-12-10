@@ -25,7 +25,7 @@ use gstreamer::prelude::*;
 
 use crate::audio::AudioCodec;
 use crate::config::Config;
-use crate::encoders::{EncoderSpec, VideoCodec};
+use crate::encoders::{Backend, EncoderSpec, VideoCodec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrimMode {
@@ -650,7 +650,25 @@ pub fn trim(req: &TrimRequest, progress: &Arc<Progress>) -> Result<TrimOutcome> 
             } else {
                 format!("нет кодировщика {}", codec.label())
             };
-            Some(spec.context(err_msg)?)
+            let spec = spec.context(err_msg)?;
+            // Media Foundation can overshoot tight targets even in CBR mode.
+            // Keep normal exports on the selected encoder and prefer x264 for
+            // this bounded H.264 export when the plugin is installed.
+            let spec = if need_bitrate
+                && spec.backend == Backend::MediaFoundation
+                && codec == VideoCodec::H264
+                && gst::ElementFactory::find("x264enc").is_some()
+            {
+                crate::encoders::resolve_quick(&Config {
+                    encoder: crate::config::Encoder::Element("x264enc".into()),
+                    video_codec: codec,
+                    ..Config::default()
+                })
+                .unwrap_or(spec)
+            } else {
+                spec
+            };
+            Some(spec)
         }
     };
     if effective_mode == TrimMode::Precise && mix_plan.is_none() {
@@ -904,7 +922,7 @@ fn run(
         venc: venc.map(|s| {
             let mut desc = s.encoder_desc(&cfg);
             if req.max_bytes.is_some()
-                && s.backend == crate::encoders::Backend::MediaFoundation
+                && s.backend == Backend::MediaFoundation
                 && s.codec == VideoCodec::H264
             {
                 // mfh264enc defaults to unconstrained VBR, which can overshoot

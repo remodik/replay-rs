@@ -600,7 +600,6 @@ fn make_noisy_clip(path: &Path, seconds: u64, freqs: &[f64]) -> anyhow::Result<(
     let enc =
         replay_rs::encoders::resolve_bitrate_controlled(replay_rs::encoders::VideoCodec::H264)
             .ok_or_else(|| anyhow::anyhow!("нет кодировщика H.264 с управлением битрейтом"))?;
-    println!("кодировщик теста лимита размера: {}", enc.element);
     let frames = seconds * 30;
     let mut desc = format!(
         "videotestsrc num-buffers={frames} pattern=snow ! video/x-raw,width=640,height=360,framerate=30/1 \
