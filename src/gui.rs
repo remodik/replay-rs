@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 
+use crate::clip_rename::rename_no_clobber;
 use crate::config::Config;
 use crate::recorder::{Recorder, SaveOutcome};
 use crate::service::{CaptureService, CaptureState};
@@ -586,8 +587,8 @@ impl App {
     }
 
     fn rename_clip(&mut self, old_path: &PathBuf, raw_name: &str, ctx: Option<&egui::Context>) {
-        let new_path = match validate_rename_target(old_path, raw_name) {
-            Ok(p) => p,
+        let new_path = match validate_rename_name(raw_name, cfg!(windows)) {
+            Ok(name) => old_path.with_file_name(name),
             Err(msg) => {
                 self.toast(format!("нельзя переименовать: {msg}"), true);
                 return;
@@ -2004,11 +2005,12 @@ fn clip_matches_filter(path: &std::path::Path, query: &str) -> bool {
 
 /// Снимает суффикс `.mp4` без учёта регистра.
 fn strip_mp4_suffix_ci(s: &str) -> &str {
-    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".mp4") {
-        &s[..s.len() - 4]
-    } else {
-        s
+    if let Some((stem, suffix)) = s.split_at_checked(s.len().saturating_sub(4)) {
+        if suffix.eq_ignore_ascii_case(".mp4") {
+            return stem;
+        }
     }
+    s
 }
 
 /// Является ли имя (до первой точки, без хвостовых пробелов) зарезервированным
@@ -2038,13 +2040,8 @@ fn is_windows_reserved_name(stem: &str) -> bool {
     false
 }
 
-/// Проверяет новое имя клипа с явным переключением правил Windows (удобно для
-/// кроссплатформенных тестов).
-fn validate_rename_target_for(
-    old_path: &Path,
-    raw_input: &str,
-    windows_rules: bool,
-) -> Result<PathBuf, String> {
+/// Нормализует имя клипа и проверяет его синтаксис без обращения к файловой системе.
+fn validate_rename_name(raw_input: &str, windows_rules: bool) -> Result<String, String> {
     let trimmed = raw_input.trim();
     if trimmed.is_empty() {
         return Err("имя не может быть пустым".into());
@@ -2072,104 +2069,7 @@ fn validate_rename_target_for(
         }
     }
 
-    let final_name = format!("{stem}.mp4");
-    let target = old_path.with_file_name(&final_name);
-    if target == old_path {
-        return Ok(target);
-    }
-
-    let old_name = old_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let is_case_only = old_name.to_lowercase() == final_name.to_lowercase();
-
-    if windows_rules {
-        // Смена только регистра того же самого файла на Windows разрешена.
-        if !is_case_only {
-            let final_lower = final_name.to_lowercase();
-            if let Some(parent) = old_path.parent() {
-                if let Ok(entries) = std::fs::read_dir(parent) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name();
-                        let Some(name_str) = name.to_str() else {
-                            continue;
-                        };
-                        let name_lower = name_str.to_lowercase();
-                        if name_lower == final_lower && name_lower != old_name.to_lowercase() {
-                            return Err("файл с таким именем уже существует".into());
-                        }
-                    }
-                }
-            }
-            if std::fs::symlink_metadata(&target).is_ok() {
-                return Err("файл с таким именем уже существует".into());
-            }
-        }
-    } else if std::fs::symlink_metadata(&target).is_ok() {
-        return Err("файл с таким именем уже существует".into());
-    }
-    Ok(target)
-}
-
-/// Проверяет новое имя клипа: сохраняет расширение `.mp4`, запрещает пути и
-/// недопустимые символы, учитывает правила платформы и не даёт перезаписать
-/// существующий файл.
-fn validate_rename_target(old_path: &Path, raw_input: &str) -> Result<PathBuf, String> {
-    validate_rename_target_for(old_path, raw_input, cfg!(windows))
-}
-
-/// Переименовывает файл без риска молча перезаписать существующий целевой файл
-/// (устраняет TOCTOU между проверкой существования и `rename`).
-fn rename_no_clobber(old_path: &Path, new_path: &Path) -> std::io::Result<()> {
-    if old_path == new_path {
-        return Ok(());
-    }
-    let old_name = old_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let new_name = new_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let same_dir = old_path.parent() == new_path.parent();
-    let case_only = same_dir && old_name.to_lowercase() == new_name.to_lowercase();
-
-    // На регистронезависимой ФС (Windows / casefold) переименование одного и
-    // того же файла со сменой регистра безопасно выполняется через rename.
-    if case_only {
-        if cfg!(windows) {
-            return std::fs::rename(old_path, new_path);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if let (Ok(m1), Ok(m2)) = (
-                std::fs::symlink_metadata(old_path),
-                std::fs::symlink_metadata(new_path),
-            ) {
-                if m1.dev() == m2.dev() && m1.ino() == m2.ino() {
-                    return std::fs::rename(old_path, new_path);
-                }
-            }
-        }
-    }
-
-    // Атомарная публикация без перезаписи: hard_link гарантированно вернёт
-    // AlreadyExists, если целевой файл появился конкурентно.
-    match std::fs::hard_link(old_path, new_path) {
-        Ok(()) => {
-            if let Err(e) = std::fs::remove_file(old_path) {
-                let _ = std::fs::remove_file(new_path);
-                return Err(e);
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-            // Запасной путь для ФС без жёстких ссылок (например FAT32/exFAT).
-            if std::fs::symlink_metadata(new_path).is_ok() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "target already exists",
-                ));
-            }
-            std::fs::rename(old_path, new_path)
-        }
-        Err(e) => Err(e),
-    }
+    Ok(format!("{stem}.mp4"))
 }
 
 /// «1 клип», «3 клипа», «11 клипов».
@@ -2814,57 +2714,35 @@ mod tests {
     }
 
     #[test]
-    fn validate_rename_target_checks_extension_chars_and_collisions() {
-        let dir = std::env::temp_dir().join(format!("replay-gui-val-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let a = dir.join("replay_a.mp4");
-        let b = dir.join("replay_b.mp4");
-        std::fs::write(&a, b"a").unwrap();
-        std::fs::write(&b, b"b").unwrap();
-
-        assert_eq!(
-            validate_rename_target(&a, "my_clutch").unwrap(),
-            dir.join("my_clutch.mp4")
-        );
-        assert_eq!(
-            validate_rename_target(&a, "  my_clutch.mp4  ").unwrap(),
-            dir.join("my_clutch.mp4")
-        );
-        assert_eq!(
-            validate_rename_target(&a, "my_clutch.Mp4").unwrap(),
-            dir.join("my_clutch.mp4")
-        );
-        // То же самое имя допустимо (превратится в no-op).
-        assert_eq!(validate_rename_target(&a, "replay_a").unwrap(), a);
-
-        // Коллизия с существующим файлом запрещена.
-        assert!(validate_rename_target(&a, "replay_b").is_err());
-        assert!(validate_rename_target(&a, "replay_b.mp4").is_err());
-
-        // Пустые, спец-имена и разделители пути запрещены.
-        for bad in [
-            "", "   ", ".mp4", ".", "..", "a/b", r"a\b", "bad:name", "a*b",
-        ] {
-            assert!(
-                validate_rename_target(&a, bad).is_err(),
-                "должно отклонить {bad:?}"
+    fn validate_rename_name_normalizes_extension_and_rejects_invalid_characters() {
+        for windows_rules in [false, true] {
+            for input in ["my_clutch", "  my_clutch.mp4  ", "my_clutch.Mp4"] {
+                assert_eq!(
+                    validate_rename_name(input, windows_rules).unwrap(),
+                    "my_clutch.mp4"
+                );
+            }
+            assert_eq!(
+                validate_rename_name("Clip", windows_rules).unwrap(),
+                "Clip.mp4"
             );
+            assert_eq!(
+                validate_rename_name("🎬x", windows_rules).unwrap(),
+                "🎬x.mp4"
+            );
+            for bad in [
+                "", "   ", ".mp4", ".", "..", "a/b", r"a\b", "bad:name", "a*b",
+            ] {
+                assert!(
+                    validate_rename_name(bad, windows_rules).is_err(),
+                    "должно отклонить {bad:?}"
+                );
+            }
         }
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn validate_rename_target_handles_windows_reserved_names_and_case_only_renames() {
-        let dir = std::env::temp_dir().join(format!("replay-gui-winval-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let a = dir.join("clip.mp4");
-        let b = dir.join("Other.mp4");
-        std::fs::write(&a, b"a").unwrap();
-        std::fs::write(&b, b"b").unwrap();
-
+    fn validate_rename_name_checks_windows_reserved_names() {
         // Windows-резервированные имена устройств (с регистром, расширениями и пробелами).
         for reserved in [
             "CON",
@@ -2887,74 +2765,23 @@ mod tests {
             "conout$",
         ] {
             assert!(
-                validate_rename_target_for(&a, reserved, true).is_err(),
+                validate_rename_name(reserved, true).is_err(),
                 "Windows-правила должны отклонить {reserved:?}"
             );
         }
 
-        // На Unix (windows_rules=false) CON/NUL допустимы — лишних запретов нет.
-        assert_eq!(
-            validate_rename_target_for(&a, "CON", false).unwrap(),
-            dir.join("CON.mp4")
-        );
-        assert_eq!(
-            validate_rename_target_for(&a, "NUL", false).unwrap(),
-            dir.join("NUL.mp4")
-        );
-
-        // Обычные имена, лишь начинающиеся с CON/COM, разрешены и на Windows.
-        assert_eq!(
-            validate_rename_target_for(&a, "console_clutch", true).unwrap(),
-            dir.join("console_clutch.mp4")
-        );
-        assert_eq!(
-            validate_rename_target_for(&a, "COM10", true).unwrap(),
-            dir.join("COM10.mp4")
-        );
-
-        // Коллизия без учёта регистра с другим файлом запрещена по правилам Windows.
-        assert!(validate_rename_target_for(&a, "other", true).is_err());
-        assert!(validate_rename_target_for(&a, "OTHER.MP4", true).is_err());
-
-        // Смена только регистра того же файла разрешена на обеих платформах!
-        assert_eq!(
-            validate_rename_target_for(&a, "Clip", true).unwrap(),
-            dir.join("Clip.mp4")
-        );
-        assert_eq!(
-            validate_rename_target_for(&a, "Clip", false).unwrap(),
-            dir.join("Clip.mp4")
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn rename_no_clobber_refuses_to_overwrite_existing_target() {
-        let dir = std::env::temp_dir().join(format!("replay-gui-nocl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("src.mp4");
-        let existing = dir.join("existing.mp4");
-        let fresh = dir.join("fresh.mp4");
-        std::fs::write(&src, b"source-data").unwrap();
-        std::fs::write(&existing, b"precious-data").unwrap();
-
-        let err = rename_no_clobber(&src, &existing).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(&src).unwrap(), b"source-data");
-        assert_eq!(std::fs::read(&existing).unwrap(), b"precious-data");
-
-        rename_no_clobber(&src, &fresh).unwrap();
-        assert!(!src.exists());
-        assert_eq!(std::fs::read(&fresh).unwrap(), b"source-data");
-
-        // Смена только регистра того же файла работает.
-        let upper = dir.join("Fresh.mp4");
-        rename_no_clobber(&fresh, &upper).unwrap();
-        assert_eq!(std::fs::read(&upper).unwrap(), b"source-data");
-
-        std::fs::remove_dir_all(&dir).ok();
+        for name in ["CON", "NUL"] {
+            assert_eq!(
+                validate_rename_name(name, false).unwrap(),
+                format!("{name}.mp4")
+            );
+        }
+        for name in ["console_clutch", "COM10"] {
+            assert_eq!(
+                validate_rename_name(name, true).unwrap(),
+                format!("{name}.mp4")
+            );
+        }
     }
 
     #[test]
@@ -2962,7 +2789,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("replay-gui-ren-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let old_clip = dir.join("replay_old.mp4");
+        let old_clip = dir.join("clip.mp4");
         let taken = dir.join("taken.mp4");
         std::fs::write(&old_clip, b"video").unwrap();
         std::fs::write(&taken, b"other").unwrap();
@@ -2982,9 +2809,23 @@ mod tests {
             thumb: Some(old_thumb.clone()),
         }];
 
+        app.thumb_tasks.insert(
+            old_clip.clone(),
+            ThumbEntry {
+                stamp,
+                attempts: 0,
+                state: ThumbState::Ready(old_thumb.clone()),
+            },
+        );
+        app.pending_delete = Some(old_clip.clone());
+
         // Попытка перезаписать существующий файл отклоняется.
         app.rename_clip(&old_clip, "taken", None);
-        assert!(old_clip.exists());
+        assert_eq!(std::fs::read(&old_clip).unwrap(), b"video");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"other");
+        assert_eq!(std::fs::read(&old_thumb).unwrap(), b"jpeg");
+        assert!(app.thumb_tasks.contains_key(&old_clip));
+        assert_eq!(app.pending_delete.as_ref(), Some(&old_clip));
         assert_eq!(app.clips[0].path, old_clip);
         assert!(crate::saver::is_managed_clip(&old_clip));
 
@@ -2992,12 +2833,44 @@ mod tests {
         app.rename_clip(&old_clip, "highlight", None);
         let new_clip = dir.join("highlight.mp4");
         assert!(!old_clip.exists());
-        assert!(new_clip.exists());
+        assert_eq!(std::fs::read(&new_clip).unwrap(), b"video");
+        assert!(!crate::saver::is_managed_clip(&old_clip));
         assert_eq!(app.clips[0].path, new_clip);
         assert!(crate::saver::is_managed_clip(&new_clip));
         let new_thumb = app.clips[0].thumb.clone().expect("превью должно переехать");
-        assert!(new_thumb.exists());
+        assert_eq!(new_thumb, thumbs::thumb_path(&new_clip));
+        assert_eq!(std::fs::read(&new_thumb).unwrap(), b"jpeg");
+        assert!(!app.thumb_tasks.contains_key(&old_clip));
+        assert!(matches!(
+            &app.thumb_tasks[&new_clip].state,
+            ThumbState::Ready(path) if path == &new_thumb
+        ));
+        assert_eq!(app.pending_delete.as_ref(), Some(&new_clip));
         assert!(!old_thumb.exists());
+
+        // Переименование только регистра должно обновить ключи реестра и кеша.
+        let case_variant = dir.join("Highlight.mp4");
+        let case_insensitive = case_variant.exists();
+        app.rename_clip(&new_clip, "Highlight", None);
+        let new_clip =
+            if cfg!(target_os = "linux") && case_insensitive && app.clips[0].path == new_clip {
+                assert!(app.thumb_tasks.contains_key(&new_clip));
+                new_clip
+            } else {
+                assert_eq!(app.clips[0].path, case_variant);
+                assert!(crate::saver::is_managed_clip(&case_variant));
+                assert!(!crate::saver::is_managed_clip(&new_clip));
+                assert_eq!(std::fs::read(&case_variant).unwrap(), b"video");
+                assert!(!app.thumb_tasks.contains_key(&new_clip));
+                let case_thumb = thumbs::thumb_path(&case_variant);
+                assert!(matches!(
+                    &app.thumb_tasks[&case_variant].state,
+                    ThumbState::Ready(path) if path == &case_thumb
+                ));
+                assert_eq!(std::fs::read(&case_thumb).unwrap(), b"jpeg");
+                assert!(!new_thumb.exists());
+                case_variant
+            };
 
         // Удаление клипа убирает запись из реестра и состояние превью.
         app.delete_clip(&new_clip, None);

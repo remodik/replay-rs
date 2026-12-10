@@ -1,4 +1,5 @@
 pub mod audio;
+mod clip_rename;
 pub mod config;
 pub mod encoders;
 pub mod gui;
