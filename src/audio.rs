@@ -500,12 +500,12 @@ impl SourceMeter {
     }
 
     pub fn status(&self) -> SourceStatus {
-        if let Some(reason) = self
+        let failure = self
             .failure
             .lock()
             .expect("состояние источника отравлено")
-            .clone()
-        {
+            .clone();
+        if let Some(reason) = failure {
             return SourceStatus::Failed(reason);
         }
         if !self.active.load(Ordering::Acquire) {
@@ -612,6 +612,19 @@ impl AudioRingBuffer {
             .iter()
             .skip(start)
             .take_while(|f| f.pts <= to_pts)
+            .cloned()
+            .collect()
+    }
+
+    /// Кадры строго после `after_pts` и не позже `to_pts`.
+    ///
+    /// Используется при двухфазном снимке сохранения: начало окна снимается до
+    /// ожидания `wait_for_audio` (защита от вытеснения), а хвост добирается
+    /// после ожидания без дублирования кадров.
+    pub fn snapshot_after(&self, after_pts: i64, to_pts: i64) -> Vec<Frame> {
+        self.frames
+            .iter()
+            .filter(|f| f.pts > after_pts && f.pts <= to_pts)
             .cloned()
             .collect()
     }
