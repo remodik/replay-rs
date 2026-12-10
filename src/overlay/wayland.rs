@@ -191,13 +191,14 @@ fn classify_poll(n: i32, revents: i16, errno: i32) -> Result<PollOutcome> {
     if n == 0 {
         return Ok(PollOutcome::Timeout);
     }
+    // Последнее сообщение композитора может прийти вместе с POLLHUP.
+    if (revents & libc::POLLIN) != 0 && (revents & libc::POLLNVAL) == 0 {
+        return Ok(PollOutcome::Readable);
+    }
     if (revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
         return Err(anyhow::anyhow!(
             "Wayland: соединение разорвано (revents={revents:#x})"
         ));
-    }
-    if (revents & libc::POLLIN) != 0 {
-        return Ok(PollOutcome::Readable);
     }
     Ok(PollOutcome::Timeout)
 }
@@ -217,8 +218,9 @@ fn wait_events(
             events: libc::POLLIN,
             revents: 0,
         };
+        let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
         // SAFETY: один валидный pollfd на время вызова.
-        let n = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as i32) };
+        let n = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         let errno = if n < 0 {
             std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
         } else {
@@ -500,7 +502,10 @@ mod tests {
         assert!(classify_poll(1, libc::POLLHUP, 0).is_err());
         assert!(classify_poll(1, libc::POLLERR, 0).is_err());
         assert!(classify_poll(1, libc::POLLNVAL, 0).is_err());
-        assert!(classify_poll(1, libc::POLLIN | libc::POLLHUP, 0).is_err());
+        assert_eq!(
+            classify_poll(1, libc::POLLIN | libc::POLLHUP, 0).unwrap(),
+            PollOutcome::Readable
+        );
     }
 
     #[test]

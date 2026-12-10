@@ -17,6 +17,7 @@ use common::{
     audio_tones, decode_audio_pcm, decode_video_frames, goertzel, inspect_mp4, make_clip,
     tone_label,
 };
+use replay_rs::encoders::VideoCodec;
 use replay_rs::ringbuf::NS;
 use replay_rs::trim::{self, AudioMix, Progress, TrimMode, TrimRequest};
 use replay_rs::{media, player};
@@ -587,7 +588,12 @@ fn precise_trim_scales_height_preserving_aspect_and_even_size() {
 }
 
 /// Строит сложный высокодинамичный клип с белым шумом (`pattern=snow`) и звуком.
-fn make_noisy_clip(path: &Path, seconds: u64, freqs: &[f64]) -> anyhow::Result<()> {
+fn make_noisy_clip(
+    path: &Path,
+    seconds: u64,
+    freqs: &[f64],
+    codec: VideoCodec,
+) -> anyhow::Result<()> {
     use gstreamer::prelude::*;
     use replay_rs::config::Config;
 
@@ -597,15 +603,23 @@ fn make_noisy_clip(path: &Path, seconds: u64, freqs: &[f64]) -> anyhow::Result<(
         bitrate: 2500,
         ..Config::default()
     };
-    let enc =
-        replay_rs::encoders::resolve_bitrate_controlled(replay_rs::encoders::VideoCodec::H264)
-            .ok_or_else(|| anyhow::anyhow!("нет кодировщика H.264 с управлением битрейтом"))?;
+    let enc = if codec == VideoCodec::H265 {
+        replay_rs::encoders::resolve_quick(&Config {
+            encoder: replay_rs::config::Encoder::Element("x265enc".into()),
+            video_codec: codec,
+            ..Config::default()
+        })
+    } else {
+        replay_rs::encoders::resolve_bitrate_controlled(codec)
+    }
+    .ok_or_else(|| anyhow::anyhow!("нет кодировщика {} с управлением битрейтом", codec.label()))?;
     let frames = seconds * 30;
     let mut desc = format!(
         "videotestsrc num-buffers={frames} pattern=snow ! video/x-raw,width=640,height=360,framerate=30/1 \
-         ! {conv} ! {enc} ! h264parse ! mp4mux name=mux faststart=true ! filesink name=out",
+         ! {conv} ! {enc} ! {parser} ! mp4mux name=mux faststart=true ! filesink name=out",
         conv = enc.convert(),
         enc = enc.encoder_desc(&cfg),
+        parser = codec.mux_parser(),
     );
     if !freqs.is_empty() {
         let codec = replay_rs::audio::choose_codec(replay_rs::audio::CodecPreference::Auto)
@@ -653,7 +667,7 @@ fn size_limit_enforces_actual_file_size_with_retries_and_clean_failure() {
     gst::init().unwrap();
     let dir = temp_dir("size-limit");
     let clip = dir.join("replay_snow.mp4");
-    make_noisy_clip(&clip, 6, &[440.0]).expect("шумный клип");
+    make_noisy_clip(&clip, 6, &[440.0], VideoCodec::H264).expect("шумный клип");
     let orig_bytes = std::fs::read(&clip).unwrap();
 
     // 1) Original (без лимита): 1 попытка, регистрируется в реестре.
@@ -731,7 +745,7 @@ fn size_limit_handles_zero_one_and_two_audio_tracks() {
         ("2tracks_mix", &[440.0, 880.0][..], true),
     ] {
         let clip = dir.join(format!("src_{tag}.mp4"));
-        make_noisy_clip(&clip, 4, freqs).expect(tag);
+        make_noisy_clip(&clip, 4, freqs, VideoCodec::H264).expect(tag);
         let mut req = request(&clip, 0.5, 3.5, TrimMode::Fast);
         req.output = dir.join(format!("out_{tag}.mp4"));
         req.bitrate_kbps = 2000;
@@ -753,4 +767,34 @@ fn size_limit_handles_zero_one_and_two_audio_tracks() {
     }
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[ignore = "нужен x265enc и декодер HEVC"]
+fn hevc_export_with_size_limit_preserves_codec() {
+    gst::init().unwrap();
+    if gst::ElementFactory::find("x265enc").is_none()
+        || gst::ElementFactory::find("avdec_h265").is_none()
+    {
+        eprintln!("HEVC-тест требует x265enc и avdec_h265");
+        return;
+    }
+    let dir = temp_dir("size-hevc");
+    let source = dir.join("noisy-hevc.mp4");
+    make_noisy_clip(&source, 4, &[], VideoCodec::H265).unwrap();
+
+    let mut req = request(&source, 0.5, 3.5, TrimMode::Precise);
+    req.bitrate_kbps = 2000;
+    req.max_bytes = Some(350_000);
+    let out = trim::trim(&req, &Arc::new(Progress::default())).unwrap();
+
+    assert!(std::fs::metadata(&out.output).unwrap().len() <= 350_000);
+    assert_eq!(
+        media::probe(&out.output).unwrap().video().unwrap().media,
+        "video/x-h265"
+    );
+    assert!(decode_video_frames(&out.output).unwrap() >= 85);
+    assert!(!replay_rs::saver::part_path(&req.output).exists());
+
+    std::fs::remove_dir_all(dir).unwrap();
 }

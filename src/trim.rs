@@ -651,20 +651,23 @@ pub fn trim(req: &TrimRequest, progress: &Arc<Progress>) -> Result<TrimOutcome> 
                 format!("нет кодировщика {}", codec.label())
             };
             let spec = spec.context(err_msg)?;
-            // Media Foundation can overshoot tight targets even in CBR mode.
-            // Keep normal exports on the selected encoder and prefer x264 for
-            // this bounded H.264 export when the plugin is installed.
-            let spec = if need_bitrate
-                && spec.backend == Backend::MediaFoundation
-                && codec == VideoCodec::H264
-                && gst::ElementFactory::find("x264enc").is_some()
-            {
-                crate::encoders::resolve_quick(&Config {
-                    encoder: crate::config::Encoder::Element("x264enc".into()),
-                    video_codec: codec,
-                    ..Config::default()
-                })
-                .unwrap_or(spec)
+            // Media Foundation может превышать целевой битрейт даже в CBR.
+            let software_encoder = match codec {
+                VideoCodec::H264 => Some("x264enc"),
+                VideoCodec::H265 => Some("x265enc"),
+                VideoCodec::Av1 => None,
+            };
+            let spec = if need_bitrate && spec.backend == Backend::MediaFoundation {
+                software_encoder
+                    .filter(|element| gst::ElementFactory::find(element).is_some())
+                    .and_then(|element| {
+                        crate::encoders::resolve_quick(&Config {
+                            encoder: crate::config::Encoder::Element(element.into()),
+                            video_codec: codec,
+                            ..Config::default()
+                        })
+                    })
+                    .unwrap_or(spec)
             } else {
                 spec
             };
@@ -795,8 +798,8 @@ pub fn trim(req: &TrimRequest, progress: &Arc<Progress>) -> Result<TrimOutcome> 
         .with_context(|| format!("не удалось записать {}", req.output.display()))?;
     part_guard.disarm();
     if let Err(e) = crate::saver::register_managed_clip(&req.output) {
-        eprintln!(
-            "replay-rs: не удалось зарегистрировать экспорт {}: {e:#}",
+        log::warn!(
+            "не удалось зарегистрировать экспорт {}: {e:#}",
             req.output.display()
         );
     }
@@ -921,12 +924,7 @@ fn run(
         end: end.nseconds(),
         venc: venc.map(|s| {
             let mut desc = s.encoder_desc(&cfg);
-            if req.max_bytes.is_some()
-                && s.backend == Backend::MediaFoundation
-                && s.codec == VideoCodec::H264
-            {
-                // mfh264enc defaults to unconstrained VBR, which can overshoot
-                // the requested bitrate even on the final size-limit retry.
+            if req.max_bytes.is_some() && s.backend == Backend::MediaFoundation {
                 desc.push_str(" rc-mode=cbr");
             }
             (s.convert_scaled(target_size), desc)

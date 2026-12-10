@@ -127,9 +127,12 @@ pub fn protect_clip(path: &Path) -> ClipGuard {
 
 /// Защищён ли клип активной операцией (экспорт, просмотр, переименование).
 pub fn is_clip_protected(path: &Path) -> bool {
-    let key = canonical_or_raw(path);
+    is_canonical_clip_protected(&canonical_or_raw(path))
+}
+
+fn is_canonical_clip_protected(path: &Path) -> bool {
     let map = protected_map().lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&key).copied().unwrap_or(0) > 0
+    map.get(path).copied().unwrap_or(0) > 0
 }
 
 fn is_single_safe_filename(name: &str) -> bool {
@@ -440,6 +443,15 @@ fn verify_managed_entry(
     canon_dir: &Path,
     entry: &ManagedClip,
 ) -> Option<(PathBuf, std::time::SystemTime, u64)> {
+    let (path, modified, size) = check_managed_metadata(canon_dir, entry)?;
+    (compute_fingerprint(&path, size).ok()? == entry.fingerprint).then_some((path, modified, size))
+}
+
+/// Проверяет метаданные записи без чтения содержимого клипа.
+fn check_managed_metadata(
+    canon_dir: &Path,
+    entry: &ManagedClip,
+) -> Option<(PathBuf, std::time::SystemTime, u64)> {
     if !is_single_safe_filename(&entry.name) {
         return None;
     }
@@ -460,10 +472,6 @@ fn verify_managed_entry(
         return None;
     }
     if entry.unix_ino.is_some() && entry.unix_ino != ino {
-        return None;
-    }
-    let fp = compute_fingerprint(&canon_file, meta.len()).ok()?;
-    if fp != entry.fingerprint {
         return None;
     }
     let modified = meta.modified().unwrap_or(UNIX_EPOCH);
@@ -620,80 +628,74 @@ pub fn enforce_clips_limit_bytes_report(
     };
 
     let mut total: u64 = 0;
-    let mut removable: Vec<(std::time::SystemTime, String, PathBuf, u64)> = Vec::new();
+    let mut removable = Vec::new();
     let mut valid_names: Vec<ManagedClip> = Vec::with_capacity(reg.clips.len());
     let mut registry_dirty = false;
     let mut skipped_protected = 0usize;
 
     for entry in reg.clips.drain(..) {
-        if !is_single_safe_filename(&entry.name) {
-            registry_dirty = true;
-            continue;
-        }
-        let raw_path = dir.join(&entry.name);
-        match std::fs::symlink_metadata(&raw_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Файл был удалён или перемещён извне — убираем устаревшую запись.
-                registry_dirty = true;
-                continue;
-            }
-            _ => {}
-        }
-        let Some((canon_path, modified, size)) = verify_managed_entry(&canon_dir, &entry) else {
-            // Симлинк, выход за пределы каталога или внешнее изменение файла:
-            // fail-safe — не удаляем файл и снимаем с него управление.
-            log::warn!(
-                "авторотация: файл {} изменён извне или не прошёл проверку безопасности — пропущен",
-                raw_path.display()
-            );
+        let Some((canon_path, modified, size)) = check_managed_metadata(&canon_dir, &entry) else {
+            // Симлинк, выход за границы папки, удаление или изменение файла.
             registry_dirty = true;
             continue;
         };
 
         total = total.saturating_add(size);
-        let entry_name = entry.name.clone();
-        valid_names.push(entry);
-
-        if is_keep(&canon_path, &raw_path) || is_clip_protected(&canon_path) {
+        let raw_path = dir.join(&entry.name);
+        if is_keep(&canon_path, &raw_path) || is_canonical_clip_protected(&canon_path) {
             skipped_protected += 1;
         } else {
-            removable.push((modified, entry_name, raw_path, size));
+            removable.push((modified, raw_path, valid_names.len()));
         }
+        valid_names.push(entry);
     }
 
     reg.clips = valid_names;
 
     if total > limit_bytes {
         // Сначала самые старые по времени изменения; при равном mtime — по имени.
-        removable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-        for (_, name, path, size) in removable {
+        removable.sort_unstable();
+        let mut obsolete = std::collections::HashSet::new();
+        for (_, path, index) in removable {
             if total <= limit_bytes {
                 break;
             }
-            // Повторно проверяем защиту непосредственно перед удалением.
             if is_clip_protected(&path) {
                 skipped_protected += 1;
                 continue;
             }
-            // Повторно убеждаемся, что файл не подменили на симлинк.
-            let still_safe = std::fs::symlink_metadata(&path)
-                .is_ok_and(|m| m.file_type().is_file())
-                && std::fs::canonicalize(&path)
-                    .is_ok_and(|cp| cp.parent() == Some(canon_dir.as_path()));
-            if !still_safe {
+
+            // Перепроверяем метаданные и читаем отпечаток только перед удалением.
+            let entry = &reg.clips[index];
+            let Some((canon_path, _, size)) = verify_managed_entry(&canon_dir, entry) else {
                 log::warn!(
-                    "авторотация: небезопасный путь перед удалением {}, пропущен",
+                    "авторотация: файл {} изменён извне или не прошёл проверку безопасности — пропущен",
+                    path.display()
+                );
+                obsolete.insert(index);
+                total = total.saturating_sub(entry.size);
+                continue;
+            };
+            if is_keep(&canon_path, &path) || is_canonical_clip_protected(&canon_path) {
+                skipped_protected += 1;
+                continue;
+            }
+
+            // Отпечаток читается с диска: после чтения ещё раз проверяем путь.
+            if !check_managed_metadata(&canon_dir, entry)
+                .is_some_and(|(current_path, _, _)| current_path == canon_path)
+            {
+                log::warn!(
+                    "авторотация: путь {} изменился перед удалением",
                     path.display()
                 );
                 continue;
             }
 
-            match std::fs::remove_file(&path) {
+            match std::fs::remove_file(&canon_path) {
                 Ok(()) => {
-                    crate::thumbs::remove_thumb(&path);
-                    reg.clips.retain(|c| c.name != name);
-                    registry_dirty = true;
+                    crate::thumbs::remove_thumb(&canon_path);
+                    obsolete.insert(index);
                     total = total.saturating_sub(size);
                     log::info!(
                         "авторотация: удалён старый клип {} ({:.1} МБ)",
@@ -704,6 +706,15 @@ pub fn enforce_clips_limit_bytes_report(
                 }
                 Err(e) => log::warn!("авторотация: не удалось удалить {}: {e}", path.display()),
             }
+        }
+        if !obsolete.is_empty() {
+            registry_dirty = true;
+            let mut index = 0;
+            reg.clips.retain(|_| {
+                let keep = !obsolete.contains(&index);
+                index += 1;
+                keep
+            });
         }
     }
 
@@ -1248,6 +1259,45 @@ mod tests {
         assert!(newest.exists());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rotation_checks_fingerprint_only_when_a_clip_becomes_a_delete_candidate() {
+        let dir =
+            std::env::temp_dir().join(format!("replay-rot-fingerprint-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let oldest = make_timed_file(&dir, "oldest.mp4", 400, 10, 0x11);
+        let middle = make_timed_file(&dir, "middle.mp4", 400, 20, 0x22);
+        let newest = make_timed_file(&dir, "newest.mp4", 400, 30, 0x33);
+        for clip in [&oldest, &middle, &newest] {
+            register_managed_clip(clip).unwrap();
+        }
+
+        // Подменяем содержимое, сохраняя размер, inode и время изменения.
+        let modified = std::fs::metadata(&oldest).unwrap().modified().unwrap();
+        let changed = vec![0x55; 400];
+        std::fs::write(&oldest, &changed).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&oldest)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(!is_managed_clip(&oldest));
+
+        let reg = registry_path(&dir);
+        let original_registry = std::fs::read(&reg).unwrap();
+        let within_limit = enforce_clips_limit_bytes_report(&dir, 1200, &newest);
+        assert!(within_limit.removed.is_empty());
+        assert_eq!(std::fs::read(&reg).unwrap(), original_registry);
+
+        let over_limit = enforce_clips_limit_bytes_report(&dir, 400, &newest);
+        assert_eq!(over_limit.removed, [middle]);
+        assert_eq!(over_limit.remaining_bytes, 400);
+        assert_eq!(std::fs::read(&oldest).unwrap(), changed);
+        assert!(newest.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

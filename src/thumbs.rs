@@ -2,7 +2,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -112,12 +112,12 @@ struct ThumbPoolState {
     queue: VecDeque<ThumbJob>,
     queued_paths: HashSet<PathBuf>,
     cancelled: HashSet<PathBuf>,
-    shutdown: bool,
 }
 
 struct ThumbPoolShared {
     state: Mutex<ThumbPoolState>,
     cv: Condvar,
+    shutdown: AtomicBool,
 }
 
 /// Очередь генерации превью с фиксированным пулом воркеров, ограниченной
@@ -148,12 +148,15 @@ impl ThumbPool {
         on_event: impl Fn(ThumbEvent) + Send + Sync + 'static,
     ) -> Self {
         let on_event = Arc::new(on_event);
-        Self::with_runner_and_limit(workers, THUMB_MAX_QUEUE, move |clip, stamp| {
+        Self::with_runner_and_limit(workers, THUMB_MAX_QUEUE, move |clip, stamp, shutdown| {
             on_event(ThumbEvent::Started {
                 clip: clip.clone(),
                 stamp,
             });
-            let result = ensure_thumb_detailed(&clip, stamp);
+            let result = ensure_thumb_with_shutdown(&clip, stamp, Some(shutdown));
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
             on_event(ThumbEvent::Done {
                 clip,
                 stamp,
@@ -165,16 +168,16 @@ impl ThumbPool {
     fn with_runner_and_limit(
         workers: usize,
         max_queue: usize,
-        run: impl Fn(PathBuf, Option<ClipStamp>) + Send + Sync + 'static,
+        run: impl Fn(PathBuf, Option<ClipStamp>, &AtomicBool) + Send + Sync + 'static,
     ) -> Self {
         let shared = Arc::new(ThumbPoolShared {
             state: Mutex::new(ThumbPoolState {
                 queue: VecDeque::new(),
                 queued_paths: HashSet::new(),
                 cancelled: HashSet::new(),
-                shutdown: false,
             }),
             cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
         });
         let run = Arc::new(run);
         let mut handles = Vec::with_capacity(workers.max(1));
@@ -187,7 +190,7 @@ impl ThumbPool {
                     let job = {
                         let mut st = shared_w.state.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if st.shutdown {
+                            if shared_w.shutdown.load(Ordering::Acquire) {
                                 return;
                             }
                             if let Some(job) = st.queue.pop_front() {
@@ -200,7 +203,7 @@ impl ThumbPool {
                             st = shared_w.cv.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    run_w(job.clip, job.stamp);
+                    run_w(job.clip, job.stamp, &shared_w.shutdown);
                 }) {
                 Ok(h) => handles.push(h),
                 Err(e) => log::warn!("не удалось запустить поток превью #{i}: {e}"),
@@ -218,7 +221,7 @@ impl ThumbPool {
     /// повторить постановку позже).
     pub fn submit_with_stamp(&self, clip: PathBuf, stamp: Option<ClipStamp>) -> bool {
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.shutdown || self.workers.is_empty() {
+        if self.shared.shutdown.load(Ordering::Acquire) || self.workers.is_empty() {
             return false;
         }
         st.cancelled.remove(&clip);
@@ -254,7 +257,7 @@ impl Drop for ThumbPool {
     fn drop(&mut self) {
         {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.shutdown = true;
+            self.shared.shutdown.store(true, Ordering::Release);
             st.queue.clear();
             st.queued_paths.clear();
         }
@@ -395,6 +398,14 @@ pub fn ensure_thumb_detailed(
     clip: &Path,
     expected_stamp: Option<ClipStamp>,
 ) -> std::result::Result<PathBuf, ThumbError> {
+    ensure_thumb_with_shutdown(clip, expected_stamp, None)
+}
+
+fn ensure_thumb_with_shutdown(
+    clip: &Path,
+    expected_stamp: Option<ClipStamp>,
+    shutdown: Option<&AtomicBool>,
+) -> std::result::Result<PathBuf, ThumbError> {
     let initial_stamp = match ClipStamp::of_path(clip) {
         Ok(s) => s,
         Err(e) => {
@@ -430,7 +441,7 @@ pub fn ensure_thumb_detailed(
         return Ok(out);
     }
 
-    let jpeg = grab_first_frame(clip)?;
+    let jpeg = grab_first_frame(clip, shutdown)?;
     if jpeg.is_empty() {
         return Err(ThumbError::permanent(
             "кодировщик превью вернул пустой JPEG",
@@ -504,7 +515,14 @@ fn write_thumb_atomic(out: &Path, jpeg: &[u8], expected_stamp: ClipStamp) -> Res
 }
 
 /// Декодирует первый кадр и кодирует его в JPEG.
-fn grab_first_frame(clip: &Path) -> std::result::Result<Vec<u8>, ThumbError> {
+fn grab_first_frame(
+    clip: &Path,
+    shutdown: Option<&AtomicBool>,
+) -> std::result::Result<Vec<u8>, ThumbError> {
+    let stopped = || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if stopped() {
+        return Err(ThumbError::transient("генерация превью остановлена"));
+    }
     // decodebin сам выберет vah264dec. pixel-aspect-ratio=1/1 обязателен:
     // без него videoscale оставляет исходную высоту и «сжимает» кадр, унося
     // пропорции в метаданные, которых egui не видит. С PAR 1/1 высота
@@ -546,7 +564,7 @@ fn grab_first_frame(clip: &Path) -> std::result::Result<Vec<u8>, ThumbError> {
         std::time::Instant::now() + std::time::Duration::from_nanos(PULL_TIMEOUT.nseconds());
     let mut pulled = None;
     let mut bus_err = None;
-    while std::time::Instant::now() < deadline {
+    while !stopped() && std::time::Instant::now() < deadline {
         if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(50)) {
             pulled = Some(sample);
             break;
@@ -570,6 +588,9 @@ fn grab_first_frame(clip: &Path) -> std::result::Result<Vec<u8>, ThumbError> {
     }
     let _ = pipeline.set_state(gst::State::Null);
 
+    if stopped() {
+        return Err(ThumbError::transient("генерация превью остановлена"));
+    }
     let Some(sample) = pulled else {
         if let Some(msg) = bus_err {
             if let gst::MessageView::Error(err) = msg.view() {
@@ -754,7 +775,7 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
 
         let (inf, max, comp) = (in_flight.clone(), max_seen.clone(), completed.clone());
-        let pool = ThumbPool::with_runner_and_limit(2, 64, move |_, _| {
+        let pool = ThumbPool::with_runner_and_limit(2, 64, move |_, _, _| {
             let cur = inf.fetch_add(1, Ordering::AcqRel) + 1;
             max.fetch_max(cur, Ordering::AcqRel);
             std::thread::sleep(std::time::Duration::from_millis(15));
@@ -779,6 +800,26 @@ mod tests {
             "превышен лимит параллелизма: {}",
             max_seen.load(Ordering::Acquire)
         );
+    }
+
+    #[test]
+    fn dropping_pool_signals_the_running_job_before_joining() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let pool = ThumbPool::with_runner_and_limit(1, 1, move |_, _, shutdown| {
+            started_tx.send(()).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !shutdown.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            stopped_tx.send(shutdown.load(Ordering::Acquire)).unwrap();
+        });
+        pool.submit(PathBuf::from("slow.mp4"));
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        drop(pool);
+        assert!(stopped_rx.try_recv().unwrap());
     }
 
     #[test]

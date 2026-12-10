@@ -88,7 +88,14 @@ struct Clip {
 enum Msg {
     Saved(anyhow::Result<SaveOutcome>),
     ThumbEvent(thumbs::ThumbEvent),
-    Scanned { dir: PathBuf, clips: Vec<Clip> },
+    ExportRotation {
+        message: String,
+        warning: Option<String>,
+    },
+    Scanned {
+        dir: PathBuf,
+        clips: Vec<Clip>,
+    },
     AudioDevices(crate::audio::AudioDevices),
 }
 
@@ -293,12 +300,8 @@ impl App {
                     Some(cur) => stamp.is_some_and(|s| s != cur),
                 };
                 if stale {
-                    if let Ok(thumb) = result {
-                        let _ = std::fs::remove_file(&thumb);
-                        if let Some(ctx) = ctx {
-                            ctx.forget_image(&crate::platform::file_uri(&thumb));
-                        }
-                    }
+                    // Событие относится к старой версии клипа или к другой папке.
+                    // По тому же пути уже может лежать актуальное превью.
                     return;
                 }
                 let cur_stamp = current_stamp.expect("checked non-stale above");
@@ -504,6 +507,14 @@ impl App {
                         Err(e) => self.toast(format!("не сохранилось: {e:#}"), true),
                     }
                 }
+                Msg::ExportRotation { message, warning } => {
+                    if let Some(warn) = warning {
+                        self.toast(format!("{message} · {warn}"), true);
+                    } else {
+                        self.toast(message, false);
+                    }
+                    self.rescan_queued = true;
+                }
                 Msg::ThumbEvent(ev) => {
                     self.handle_thumb_event(ev, Some(ctx), Instant::now());
                 }
@@ -668,7 +679,7 @@ impl App {
                 if let Some(pool) = &self.thumb_pool {
                     pool.cancel(path);
                 }
-                thumbs::remove_thumb(path);
+                let _ = std::fs::remove_file(&old_thumb);
                 if let Some(ctx) = &ctx {
                     ctx.forget_image(&crate::platform::file_uri(&old_thumb));
                 }
@@ -1700,28 +1711,42 @@ impl App {
             ViewAction::None => {}
             ViewAction::Close => self.viewer = None,
             ViewAction::Exported(out) => {
-                let mut rotation_warning = None;
-                if cfg.max_clips_gb > 0.0 {
-                    let dir = out.output.parent().unwrap_or(&cfg.output);
-                    let report = crate::saver::enforce_clips_limit_report(
-                        dir,
-                        cfg.max_clips_gb,
-                        &out.output,
-                    );
-                    rotation_warning = report.warning;
-                }
                 let base_msg = format!(
                     "фрагмент сохранён: {} ({} – {})",
                     file_name(&out.output),
                     crate::player_view::fmt_time(out.start.nseconds() as f64 / 1e9),
                     crate::player_view::fmt_time(out.end.nseconds() as f64 / 1e9),
                 );
-                if let Some(warn) = rotation_warning {
-                    self.toast(format!("{base_msg} · {warn}"), true);
+                let ctx = ui.ctx().clone();
+                if cfg.max_clips_gb > 0.0 {
+                    let output = out.output;
+                    let tx = self.tx.clone();
+                    let repaint_ctx = ctx.clone();
+                    let message = base_msg.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("export-rotation".into())
+                        .spawn(move || {
+                            let dir = output.parent().unwrap_or(&cfg.output);
+                            let warning = crate::saver::enforce_clips_limit_report(
+                                dir,
+                                cfg.max_clips_gb,
+                                &output,
+                            )
+                            .warning;
+                            let _ = tx.send(Msg::ExportRotation { message, warning });
+                            repaint_ctx.request_repaint();
+                        });
+                    if let Err(e) = spawned {
+                        self.toast(
+                            format!("{base_msg} · авторотация не запустилась: {e}"),
+                            true,
+                        );
+                        self.start_scan(Some(ctx));
+                    }
                 } else {
                     self.toast(base_msg, false);
+                    self.start_scan(Some(ctx));
                 }
-                self.start_scan(Some(ui.ctx().clone()));
             }
             ViewAction::Notice(text, is_error) => self.toast(text, is_error),
         }
@@ -2883,7 +2908,7 @@ mod tests {
     }
 
     #[test]
-    fn thumb_state_machine_retries_transient_stops_on_permanent_and_cleans_stale() {
+    fn thumb_state_machine_retries_transient_stops_on_permanent_and_preserves_cache() {
         let dir = std::env::temp_dir().join(format!("replay-gui-thumbsm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3004,7 +3029,24 @@ mod tests {
             "удалённый клип должен исчезнуть из thumb_tasks"
         );
 
-        // 3) Опоздавший результат для удалённого клипа/старого stamp удаляет сиротское превью.
+        // 3) Опоздавший результат не трогает диск при смене папки или версии клипа.
+        std::fs::write(&clip_a, b"still exists in the previous folder").unwrap();
+        std::fs::write(&clip_b, b"new clip version").unwrap();
+        for clip in [&clip_a, &clip_b] {
+            app.handle_thumb_event(
+                thumbs::ThumbEvent::Done {
+                    clip: clip.clone(),
+                    stamp: Some(stamp1),
+                    result: Ok(orphan_thumb.clone()),
+                },
+                None,
+                t0,
+            );
+        }
+        assert_eq!(std::fs::read(&orphan_thumb).unwrap(), b"jpg");
+
+        // Даже при исчезновении клипа позднее событие не владеет файлом кеша.
+        std::fs::remove_file(&clip_a).unwrap();
         app.handle_thumb_event(
             thumbs::ThumbEvent::Done {
                 clip: clip_a.clone(),
@@ -3015,8 +3057,8 @@ mod tests {
             t0,
         );
         assert!(
-            !orphan_thumb.exists(),
-            "сиротское превью от удалённого клипа должно быть удалено"
+            orphan_thumb.exists(),
+            "устаревшее событие не должно удалять файл по общему пути кеша"
         );
 
         std::fs::remove_dir_all(&dir).ok();

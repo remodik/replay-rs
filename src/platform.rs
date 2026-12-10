@@ -205,13 +205,7 @@ fn is_windows_drive_path(s: &str) -> bool {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_file_uri(path: &str) -> String {
     let normalized = path.replace('\\', "/");
-    if let Some(rest) = strip_ascii_prefix_ignore_case(&normalized, "//?/UNC/") {
-        return format!("file://{}", percent_encode_bytes(rest.as_bytes(), false));
-    }
-    if let Some(rest) = normalized.strip_prefix("//?/") {
-        if is_windows_drive_path(rest) {
-            return format!("file:///{}", percent_encode_bytes(rest.as_bytes(), true));
-        }
+    if normalized.starts_with("//?/") {
         return format!(
             "file:///{}",
             percent_encode_bytes(normalized.as_bytes(), false)
@@ -327,6 +321,8 @@ struct LoaderShared {
     state: std::sync::Mutex<LoaderPoolState>,
     cv: std::sync::Condvar,
 }
+
+const DECODED_FILE_LOADER_ID: &str = "replay_rs::platform::DecodedFileLoader";
 
 /// Загрузчик `file://` с percent-decoding и ограниченным пулом рабочих потоков:
 /// встроенный `egui_extras::FileLoader` не декодирует `%XX`, поэтому пути с
@@ -463,7 +459,7 @@ impl Drop for DecodedFileLoader {
 
 impl eframe::egui::load::BytesLoader for DecodedFileLoader {
     fn id(&self) -> &str {
-        "replay_rs::platform::DecodedFileLoader"
+        DECODED_FILE_LOADER_ID
     }
 
     fn load(&self, ctx: &eframe::egui::Context, uri: &str) -> eframe::egui::load::BytesLoadResult {
@@ -572,7 +568,14 @@ impl eframe::egui::load::BytesLoader for DecodedFileLoader {
 /// Устанавливает загрузчики изображений egui с поддержкой percent-encoded `file://`.
 pub fn install_image_loaders(ctx: &eframe::egui::Context) {
     egui_extras::install_image_loaders(ctx);
-    ctx.add_bytes_loader(std::sync::Arc::new(DecodedFileLoader::default()));
+    let loaders = ctx.loaders();
+    let mut bytes = loaders.bytes.lock();
+    if !bytes
+        .iter()
+        .any(|loader| loader.id() == DECODED_FILE_LOADER_ID)
+    {
+        bytes.push(std::sync::Arc::new(DecodedFileLoader::default()));
+    }
 }
 
 #[cfg(test)]
@@ -608,6 +611,40 @@ mod tests {
     }
 
     #[test]
+    fn install_image_loaders_is_idempotent() {
+        let ctx = eframe::egui::Context::default();
+        for _ in 0..2 {
+            install_image_loaders(&ctx);
+        }
+        let count = ctx
+            .loaders()
+            .bytes
+            .lock()
+            .iter()
+            .filter(|loader| loader.id() == DECODED_FILE_LOADER_ID)
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decoded_extended_uri_opens_a_real_long_windows_path() {
+        let root = std::env::temp_dir().join(format!("replay-long-uri-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let dir = (0..20).fold(root.clone(), |path, _| path.join("long directory"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("превью #1.jpg");
+        std::fs::write(&file, b"thumbnail bytes").unwrap();
+
+        let decoded = file_uri_to_path(&file_uri(&file)).unwrap();
+        assert_eq!(decoded.as_os_str(), file.as_os_str());
+        assert_eq!(std::fs::read(&decoded).unwrap(), b"thumbnail bytes");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn windows_drive_unc_and_extended_length_uris_round_trip() {
         let drive_uri = windows_file_uri(r"C:\Users\User Name\preview.jpg");
         assert_eq!(drive_uri, "file:///C:/Users/User%20Name/preview.jpg");
@@ -629,25 +666,23 @@ mod tests {
         // Extended-length local drive path: \\?\C:\...
         let ext_drive = r"\\?\C:\Users\Имя\日本語\clip #1?50%.jpg";
         let ext_drive_uri = windows_file_uri(ext_drive);
-        assert!(
-            ext_drive_uri.starts_with("file:///C:/Users/"),
-            "{ext_drive_uri}"
-        );
+        assert!(ext_drive_uri.contains("%3F"), "{ext_drive_uri}");
         assert_eq!(
             windows_uri_to_path_string(&ext_drive_uri).unwrap(),
-            r"C:\Users\Имя\日本語\clip #1?50%.jpg"
+            ext_drive
         );
 
-        // Extended-length UNC path: \\?\UNC\server\share\...
+        // Extended-length UNC path.
         let ext_unc = r"\\?\UNC\fileserver\clips\тест #2.jpg";
         let ext_unc_uri = windows_file_uri(ext_unc);
-        assert!(
-            ext_unc_uri.starts_with("file://fileserver/clips/"),
-            "{ext_unc_uri}"
-        );
+        assert!(ext_unc_uri.contains("%3F"), "{ext_unc_uri}");
+        assert_eq!(windows_uri_to_path_string(&ext_unc_uri).unwrap(), ext_unc);
+
+        let long = format!(r"\\?\C:\{}clip.jpg", r"long directory\".repeat(25));
+        assert!(long.len() > 260);
         assert_eq!(
-            windows_uri_to_path_string(&ext_unc_uri).unwrap(),
-            r"\\fileserver\clips\тест #2.jpg"
+            windows_uri_to_path_string(&windows_file_uri(&long)).unwrap(),
+            long
         );
 
         // localhost authority форма тоже поддерживается.

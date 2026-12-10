@@ -1102,9 +1102,9 @@ fn hotkey_from_events(
     None
 }
 
-/// Читает горячие клавиши плеера, если фокус не находится в текстовом поле.
+/// Читает горячие клавиши, когда клавиатура свободна от полей ввода и меню.
 fn poll_player_hotkey(ctx: &egui::Context, is_exporting: bool) -> Option<PlayerHotkey> {
-    if ctx.egui_wants_keyboard_input() {
+    if ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx) || ctx.any_popup_open() {
         return None;
     }
     ctx.input(|i| hotkey_from_events(&i.events, i.modifiers, is_exporting))
@@ -1419,6 +1419,37 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(got_focused, None);
+    }
+
+    #[test]
+    fn escape_only_closes_player_when_no_popup_is_open() {
+        let ctx = egui::Context::default();
+        let popup = egui::Id::new("export-presets");
+        let input = |pressed| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input(true), |ui| {
+            egui::Popup::open_id(ui.ctx(), popup);
+            assert_eq!(poll_player_hotkey(ui.ctx(), false), None);
+        });
+        out.textures_delta.clear();
+        egui::Popup::close_id(&ctx, popup);
+        let mut out = ctx.run_ui(input(false), |_| {});
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(input(true), |ui| {
+            assert_eq!(
+                poll_player_hotkey(ui.ctx(), false),
+                Some(PlayerHotkey::Close)
+            );
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

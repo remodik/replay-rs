@@ -6,6 +6,7 @@
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
@@ -124,6 +125,8 @@ fn save_token_to(path: &std::path::Path, token: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+    static TOKEN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let dir = path
         .parent()
         .with_context(|| format!("у {} нет каталога", path.display()))?;
@@ -131,18 +134,17 @@ fn save_token_to(path: &std::path::Path, token: &str) -> Result<()> {
         .with_context(|| format!("не удалось создать {}", dir.display()))?;
 
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
+    let seq = TOKEN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
     let tmp = dir.join(tmp_name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("не удалось создать {}", tmp.display()))?;
 
     let written = (|| -> Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("не удалось создать {}", tmp.display()))?;
-        // Явно затягиваем права даже если временный файл уже существовал.
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("не удалось выставить права {}", tmp.display()))?;
         file.write_all(token.as_bytes())
@@ -198,10 +200,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret-token");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "права restore-token должны быть 0o600");
-        assert!(
-            !dir.join("restore-token.tmp").exists(),
-            "временный файл остался после записи токена"
-        );
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["restore-token"]);
 
         std::fs::remove_dir_all(&dir).ok();
     }

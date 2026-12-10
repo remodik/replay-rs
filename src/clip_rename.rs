@@ -54,7 +54,7 @@ pub(crate) fn rename_no_clobber(source: &Path, target: &Path) -> io::Result<()> 
     {
         return Err(io::Error::new(
             ErrorKind::Unsupported,
-            "the filesystem rejected an exclusive case-only rename",
+            "файловая система не поддерживает безопасную смену регистра имени",
         ));
     }
     result
