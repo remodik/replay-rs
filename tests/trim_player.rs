@@ -299,15 +299,22 @@ fn player_plays_seeks_switches_tracks_and_releases() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!p.is_playing());
-    // Файл удалили во время просмотра — плеер не виснет и закрывается.
     p.play();
-    std::fs::remove_file(&clip).unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    let _ = p.poll();
+    // POSIX разрешает удалить имя открытого файла. На Windows GStreamer
+    // может держать дескриптор без FILE_SHARE_DELETE до остановки плеера.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&clip).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = p.poll();
+    }
     let started = Instant::now();
     drop(p);
     assert!(started.elapsed() < Duration::from_secs(3));
-    std::fs::remove_dir_all(&dir).ok();
+    #[cfg(windows)]
+    std::fs::remove_file(&clip).expect("плеер должен освободить файл при закрытии");
+    assert!(!clip.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Длинный клип: быстрая обрезка конца не перекодирует и укладывается
@@ -593,6 +600,7 @@ fn make_noisy_clip(path: &Path, seconds: u64, freqs: &[f64]) -> anyhow::Result<(
     let enc =
         replay_rs::encoders::resolve_bitrate_controlled(replay_rs::encoders::VideoCodec::H264)
             .ok_or_else(|| anyhow::anyhow!("нет кодировщика H.264 с управлением битрейтом"))?;
+    println!("кодировщик теста лимита размера: {}", enc.element);
     let frames = seconds * 30;
     let mut desc = format!(
         "videotestsrc num-buffers={frames} pattern=snow ! video/x-raw,width=640,height=360,framerate=30/1 \

@@ -901,7 +901,18 @@ fn run(
         key: key.nseconds(),
         start: start.nseconds(),
         end: end.nseconds(),
-        venc: venc.map(|s| (s.convert_scaled(target_size), s.encoder_desc(&cfg))),
+        venc: venc.map(|s| {
+            let mut desc = s.encoder_desc(&cfg);
+            if req.max_bytes.is_some()
+                && s.backend == crate::encoders::Backend::MediaFoundation
+                && s.codec == VideoCodec::H264
+            {
+                // mfh264enc defaults to unconstrained VBR, which can overshoot
+                // the requested bitrate even on the final size-limit retry.
+                desc.push_str(" rc-mode=cbr");
+            }
+            (s.convert_scaled(target_size), desc)
+        }),
         audio_bitrate,
         mix_audio: mix_state,
         activity: activity.clone(),
