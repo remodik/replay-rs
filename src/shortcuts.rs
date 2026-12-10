@@ -204,10 +204,10 @@ async fn listen(
             }
             Either::Right((_instant, _)) => match rx.try_recv() {
                 Ok(Cmd::Configure) => {
-                    if let Err(e) = proxy
+                    let res = proxy
                         .configure_shortcuts(&session, None, Default::default())
-                        .await
-                    {
+                        .await;
+                    if let Err(e) = res {
                         log::warn!("не удалось открыть редактор комбинаций: {e}");
                     }
                 }

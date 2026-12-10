@@ -1,7 +1,7 @@
 //! Окно настроек и список клипов на egui.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -22,6 +22,34 @@ const VU_TICK: Duration = Duration::from_millis(150);
 const TOAST_LIFETIME: Duration = Duration::from_secs(6);
 /// Как часто перечитываем папку: клип мог сохраниться по хоткею, мимо GUI.
 const RESCAN_EVERY: Duration = Duration::from_secs(2);
+/// Максимальное число попыток генерации превью при временных ошибках.
+const THUMB_MAX_RETRIES: u8 = 3;
+
+/// Экспоненциальная пауза перед повтором временной ошибки превью: 1 с, 2 с, 4 с.
+fn thumb_retry_delay(attempt: u8) -> Duration {
+    Duration::from_secs(1u64 << attempt.saturating_sub(1).min(4))
+}
+
+/// Состояние генерации превью для конкретного клипа.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ThumbState {
+    Pending,
+    Running,
+    Ready(PathBuf),
+    Failed {
+        kind: thumbs::ThumbErrorKind,
+        next_retry: Option<Instant>,
+        last_error: String,
+    },
+}
+
+/// Запись состояния превью, привязанная к отпечатку файла (`ClipStamp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ThumbEntry {
+    stamp: thumbs::ClipStamp,
+    attempts: u8,
+    state: ThumbState,
+}
 
 /// Вкладки левой панели настроек.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,13 +79,14 @@ struct Clip {
     path: PathBuf,
     size: u64,
     modified: SystemTime,
+    stamp: thumbs::ClipStamp,
     thumb: Option<PathBuf>,
 }
 
 /// Результаты фоновых задач (сохранение, превью, сканирование папки, устройства звука).
 enum Msg {
     Saved(anyhow::Result<SaveOutcome>),
-    Thumb { clip: PathBuf, thumb: PathBuf },
+    ThumbEvent(thumbs::ThumbEvent),
     Scanned { dir: PathBuf, clips: Vec<Clip> },
     AudioDevices(crate::audio::AudioDevices),
 }
@@ -87,8 +116,8 @@ pub struct App {
     /// Клип, для которого ждём подтверждения удаления.
     pending_delete: Option<PathBuf>,
     saving: bool,
-    /// Превью уже считаются или не собрались — второй раз не запускаем.
-    thumb_known: HashSet<PathBuf>,
+    /// Состояние генерации превью по пути клипа (повторы, кэш, инвалидация по stamp).
+    thumb_tasks: HashMap<PathBuf, ThumbEntry>,
     /// Фиксированный пул воркеров для генерации превью.
     thumb_pool: Option<thumbs::ThumbPool>,
     last_scan: Instant,
@@ -122,9 +151,9 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let thumb_tx = std::sync::Mutex::new(tx.clone());
         let repaint = cc.egui_ctx.clone();
-        let thumb_pool = thumbs::ThumbPool::new(thumbs::THUMB_WORKERS, move |clip, thumb| {
+        let thumb_pool = thumbs::ThumbPool::new_with_events(thumbs::THUMB_WORKERS, move |ev| {
             if let Ok(tx) = thumb_tx.lock() {
-                let _ = tx.send(Msg::Thumb { clip, thumb });
+                let _ = tx.send(Msg::ThumbEvent(ev));
             }
             repaint.request_repaint();
         });
@@ -146,7 +175,7 @@ impl App {
             toast: None,
             pending_delete: None,
             saving: false,
-            thumb_known: HashSet::new(),
+            thumb_tasks: HashMap::new(),
             thumb_pool: Some(thumb_pool),
             last_scan: Instant::now(),
             scan_in_flight: false,
@@ -210,9 +239,150 @@ impl App {
         }
     }
 
+    fn submit_thumb_job(&mut self, path: &Path, stamp: thumbs::ClipStamp, attempts: u8) -> bool {
+        let Some(pool) = &self.thumb_pool else {
+            return false;
+        };
+        if pool.submit_with_stamp(path.to_path_buf(), Some(stamp)) {
+            self.thumb_tasks.insert(
+                path.to_path_buf(),
+                ThumbEntry {
+                    stamp,
+                    attempts,
+                    state: ThumbState::Pending,
+                },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_thumb_event(
+        &mut self,
+        ev: thumbs::ThumbEvent,
+        ctx: Option<&egui::Context>,
+        now: Instant,
+    ) {
+        match ev {
+            thumbs::ThumbEvent::Started { clip, stamp } => {
+                let Some(c) = self.clips.iter().find(|c| c.path == clip) else {
+                    return;
+                };
+                if stamp.is_some_and(|s| s != c.stamp) {
+                    return;
+                }
+                let entry = self.thumb_tasks.entry(clip).or_insert(ThumbEntry {
+                    stamp: c.stamp,
+                    attempts: 0,
+                    state: ThumbState::Pending,
+                });
+                if entry.stamp == c.stamp {
+                    entry.state = ThumbState::Running;
+                }
+            }
+            thumbs::ThumbEvent::Done {
+                clip,
+                stamp,
+                result,
+            } => {
+                let current_stamp = self.clips.iter().find(|c| c.path == clip).map(|c| c.stamp);
+                let stale = match current_stamp {
+                    None => true,
+                    Some(cur) => stamp.is_some_and(|s| s != cur),
+                };
+                if stale {
+                    if let Ok(thumb) = result {
+                        let _ = std::fs::remove_file(&thumb);
+                        if let Some(ctx) = ctx {
+                            ctx.forget_image(&crate::platform::file_uri(&thumb));
+                        }
+                    }
+                    return;
+                }
+                let cur_stamp = current_stamp.expect("checked non-stale above");
+                match result {
+                    Ok(thumb) => {
+                        if let Some(ctx) = ctx {
+                            ctx.forget_image(&crate::platform::file_uri(&thumb));
+                        }
+                        if let Some(c) = self.clips.iter_mut().find(|c| c.path == clip) {
+                            c.thumb = Some(thumb.clone());
+                        }
+                        self.thumb_tasks.insert(
+                            clip,
+                            ThumbEntry {
+                                stamp: cur_stamp,
+                                attempts: 0,
+                                state: ThumbState::Ready(thumb),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        let prev_attempts = self
+                            .thumb_tasks
+                            .get(&clip)
+                            .filter(|e| e.stamp == cur_stamp)
+                            .map_or(0, |e| e.attempts);
+                        let attempts = prev_attempts.saturating_add(1);
+                        let next_retry = (err.kind == thumbs::ThumbErrorKind::Transient
+                            && attempts < THUMB_MAX_RETRIES)
+                            .then(|| now + thumb_retry_delay(attempts));
+                        if next_retry.is_none() {
+                            log::warn!(
+                                "превью для {} не собралось ({:?}, попытка {attempts}): {}",
+                                clip.display(),
+                                err.kind,
+                                err.message
+                            );
+                        }
+                        self.thumb_tasks.insert(
+                            clip,
+                            ThumbEntry {
+                                stamp: cur_stamp,
+                                attempts,
+                                state: ThumbState::Failed {
+                                    kind: err.kind,
+                                    next_retry,
+                                    last_error: err.message,
+                                },
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ставит в очередь повторные попытки генерации превью после истечения backoff.
+    fn schedule_due_thumb_retries(&mut self, now: Instant) {
+        let due: Vec<(PathBuf, thumbs::ClipStamp, u8)> = self
+            .clips
+            .iter()
+            .filter(|c| c.thumb.is_none())
+            .filter_map(|c| {
+                let entry = self.thumb_tasks.get(&c.path)?;
+                if entry.stamp != c.stamp {
+                    return None;
+                }
+                match &entry.state {
+                    ThumbState::Failed {
+                        kind: thumbs::ThumbErrorKind::Transient,
+                        next_retry: Some(at),
+                        ..
+                    } if now >= *at => Some((c.path.clone(), c.stamp, entry.attempts)),
+                    _ => None,
+                }
+            })
+            .collect();
+        for (path, stamp, attempts) in due {
+            let _ = self.submit_thumb_job(&path, stamp, attempts);
+        }
+    }
+
     /// Применяет список клипов, пришедший из фонового сканирования, и
     /// догоняет недостающие превью.
-    fn apply_scanned_clips(&mut self, dir: PathBuf, clips: Vec<Clip>) {
+    fn apply_scanned_clips(&mut self, dir: PathBuf, clips: Vec<Clip>, ctx: Option<&egui::Context>) {
         self.scan_in_flight = false;
         self.last_scan = Instant::now();
         // Пока поток читал старую папку, пользователь мог переключиться на другую.
@@ -220,21 +390,79 @@ impl App {
             return;
         }
         let present: HashSet<&PathBuf> = clips.iter().map(|c| &c.path).collect();
-        self.thumb_known.retain(|p| present.contains(p));
+        let removed: Vec<(PathBuf, Option<PathBuf>)> = self
+            .thumb_tasks
+            .iter()
+            .filter(|(p, _)| !present.contains(*p))
+            .map(|(p, e)| {
+                let t = match &e.state {
+                    ThumbState::Ready(t) => Some(t.clone()),
+                    _ => None,
+                };
+                (p.clone(), t)
+            })
+            .collect();
+        for (p, thumb) in removed {
+            if let Some(pool) = &self.thumb_pool {
+                pool.cancel(&p);
+            }
+            if let (Some(ctx), Some(t)) = (ctx, thumb) {
+                ctx.forget_image(&crate::platform::file_uri(&t));
+            }
+            self.thumb_tasks.remove(&p);
+        }
         if let Some((renaming_path, _)) = &self.renaming {
             if !present.contains(renaming_path) {
                 self.renaming = None;
             }
         }
 
-        for clip in clips.iter().filter(|c| c.thumb.is_none()) {
-            // Один заход на клип: иначе пересканирование каждые 2 с плодило бы
-            // задачи для клипа, превью которого не собирается в принципе.
-            if !self.thumb_known.insert(clip.path.clone()) {
+        let now = Instant::now();
+        for clip in &clips {
+            if let Some(existing) = self.thumb_tasks.get(&clip.path) {
+                if existing.stamp != clip.stamp {
+                    if let Some(pool) = &self.thumb_pool {
+                        pool.cancel(&clip.path);
+                    }
+                    if let Some(ctx) = ctx {
+                        ctx.forget_image(&crate::platform::file_uri(&thumbs::thumb_path(
+                            &clip.path,
+                        )));
+                    }
+                    self.thumb_tasks.remove(&clip.path);
+                }
+            }
+            if let Some(thumb) = &clip.thumb {
+                self.thumb_tasks.insert(
+                    clip.path.clone(),
+                    ThumbEntry {
+                        stamp: clip.stamp,
+                        attempts: 0,
+                        state: ThumbState::Ready(thumb.clone()),
+                    },
+                );
                 continue;
             }
-            if let Some(pool) = &self.thumb_pool {
-                pool.submit(clip.path.clone());
+            match self.thumb_tasks.get(&clip.path) {
+                None => {
+                    let _ = self.submit_thumb_job(&clip.path, clip.stamp, 0);
+                }
+                Some(entry) => match &entry.state {
+                    ThumbState::Pending | ThumbState::Running => {}
+                    ThumbState::Ready(_) => {
+                        // Кэш превью удалили извне — перегенерируем.
+                        let _ = self.submit_thumb_job(&clip.path, clip.stamp, 0);
+                    }
+                    ThumbState::Failed {
+                        kind: thumbs::ThumbErrorKind::Transient,
+                        next_retry: Some(at),
+                        ..
+                    } if now >= *at => {
+                        let attempts = entry.attempts;
+                        let _ = self.submit_thumb_job(&clip.path, clip.stamp, attempts);
+                    }
+                    ThumbState::Failed { .. } => {}
+                },
             }
         }
         self.clips = clips;
@@ -256,7 +484,14 @@ impl App {
                     self.saving = false;
                     match result {
                         Ok(SaveOutcome::Saved(path)) => {
-                            self.toast(format!("сохранено: {}", file_name(&path)), false);
+                            if let Some(warn) = self.rec.take_rotation_warning() {
+                                self.toast(
+                                    format!("сохранено: {} · {warn}", file_name(&path)),
+                                    true,
+                                );
+                            } else {
+                                self.toast(format!("сохранено: {}", file_name(&path)), false);
+                            }
                             refresh = true;
                         }
                         Ok(SaveOutcome::BufferEmpty) => {
@@ -268,13 +503,11 @@ impl App {
                         Err(e) => self.toast(format!("не сохранилось: {e:#}"), true),
                     }
                 }
-                Msg::Thumb { clip, thumb } => {
-                    if let Some(c) = self.clips.iter_mut().find(|c| c.path == clip) {
-                        c.thumb = Some(thumb);
-                    }
+                Msg::ThumbEvent(ev) => {
+                    self.handle_thumb_event(ev, Some(ctx), Instant::now());
                 }
                 Msg::Scanned { dir, clips } => {
-                    self.apply_scanned_clips(dir, clips);
+                    self.apply_scanned_clips(dir, clips, Some(ctx));
                 }
                 Msg::AudioDevices(devices) => {
                     self.audio_devices = devices;
@@ -282,6 +515,7 @@ impl App {
                 }
             }
         }
+        self.schedule_due_thumb_retries(Instant::now());
         if (refresh || self.rescan_queued) && !self.scan_in_flight {
             self.rescan_queued = false;
             self.start_scan(Some(ctx.clone()));
@@ -351,7 +585,7 @@ impl App {
         self.rename_focus = true;
     }
 
-    fn rename_clip(&mut self, old_path: &PathBuf, raw_name: &str) {
+    fn rename_clip(&mut self, old_path: &PathBuf, raw_name: &str, ctx: Option<&egui::Context>) {
         let new_path = match validate_rename_target(old_path, raw_name) {
             Ok(p) => p,
             Err(msg) => {
@@ -363,20 +597,49 @@ impl App {
             self.renaming = None;
             return;
         }
+        // Защищаем клип от фоновой авторотации на время переименования.
+        let _guard = crate::saver::protect_clip(old_path);
         // Путь старого превью вычисляем до rename, чтобы canonical_key совпал
         // с исходным файлом.
         let old_thumb = thumbs::thumb_path(old_path);
-        match std::fs::rename(old_path, &new_path) {
+        match rename_no_clobber(old_path, &new_path) {
             Ok(()) => {
+                if let Err(e) = crate::saver::rename_managed_clip(old_path, &new_path) {
+                    log::warn!(
+                        "не удалось обновить реестр при переименовании {}: {e:#}",
+                        new_path.display()
+                    );
+                }
+                if let Some(pool) = &self.thumb_pool {
+                    pool.cancel(old_path);
+                }
+                if let Some(ctx) = ctx {
+                    ctx.forget_image(&crate::platform::file_uri(&old_thumb));
+                }
                 let moved_thumb = thumbs::move_thumb_from(&old_thumb, &new_path);
-                self.thumb_known.remove(old_path);
-                if moved_thumb.is_none() && self.thumb_known.insert(new_path.clone()) {
-                    if let Some(pool) = &self.thumb_pool {
-                        pool.submit(new_path.clone());
+                let stamp = thumbs::ClipStamp::of_path(&new_path).unwrap_or(thumbs::ClipStamp {
+                    size: 0,
+                    modified_ns: 0,
+                });
+                self.thumb_tasks.remove(old_path);
+                if let Some(ref thumb) = moved_thumb {
+                    if let Some(ctx) = ctx {
+                        ctx.forget_image(&crate::platform::file_uri(thumb));
                     }
+                    self.thumb_tasks.insert(
+                        new_path.clone(),
+                        ThumbEntry {
+                            stamp,
+                            attempts: 0,
+                            state: ThumbState::Ready(thumb.clone()),
+                        },
+                    );
+                } else {
+                    let _ = self.submit_thumb_job(&new_path, stamp, 0);
                 }
                 if let Some(c) = self.clips.iter_mut().find(|c| &c.path == old_path) {
                     c.path = new_path.clone();
+                    c.stamp = stamp;
                     c.thumb = moved_thumb;
                 }
                 if self.pending_delete.as_ref() == Some(old_path) {
@@ -385,15 +648,30 @@ impl App {
                 self.renaming = None;
                 self.toast(format!("переименовано: {}", file_name(&new_path)), false);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.toast(
+                    "нельзя переименовать: файл с таким именем уже существует".into(),
+                    true,
+                );
+            }
             Err(e) => self.toast(format!("не удалось переименовать: {e}"), true),
         }
     }
 
     fn delete_clip(&mut self, path: &PathBuf, ctx: Option<egui::Context>) {
+        let _guard = crate::saver::protect_clip(path);
+        let old_thumb = thumbs::thumb_path(path);
         match std::fs::remove_file(path) {
             Ok(()) => {
+                crate::saver::unregister_managed_clip(path);
+                if let Some(pool) = &self.thumb_pool {
+                    pool.cancel(path);
+                }
                 thumbs::remove_thumb(path);
-                self.thumb_known.remove(path);
+                if let Some(ctx) = &ctx {
+                    ctx.forget_image(&crate::platform::file_uri(&old_thumb));
+                }
+                self.thumb_tasks.remove(path);
                 if self.renaming.as_ref().is_some_and(|(p, _)| p == path) {
                     self.renaming = None;
                 }
@@ -412,15 +690,22 @@ fn scan_clips_dir(dir: &std::path::Path) -> Vec<Clip> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
+        })
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             let path = e.path();
+            let stamp = thumbs::ClipStamp::from_metadata(&meta);
             Some(Clip {
-                thumb: thumbs::existing_thumb(&path),
+                thumb: thumbs::existing_thumb_for_stamp(&path, Some(stamp)),
                 path,
                 size: meta.len(),
                 modified: meta.modified().ok()?,
+                stamp,
             })
         })
         .collect();
@@ -673,10 +958,8 @@ impl App {
             if ui.add_enabled(dirty, apply).clicked() {
                 self.apply_settings(Some(ctx));
             }
-            if ui
-                .add_enabled(dirty, egui::Button::new("Отменить"))
-                .clicked()
-            {
+            let cancel = ui.add_enabled(dirty, egui::Button::new("Отменить"));
+            if cancel.clicked() {
                 self.draft = self.rec.config();
             }
         });
@@ -755,9 +1038,11 @@ impl App {
         );
         ui.add(
             egui::Label::new(
-                egui::RichText::new("0 = без лимита · удаляются самые старые replay_*.mp4")
-                    .small()
-                    .weak(),
+                egui::RichText::new(
+                    "0 = без лимита · удаляются самые старые клипы replay-rs (сторонние файлы не трогаются)",
+                )
+                .small()
+                .weak(),
             )
             .wrap(),
         );
@@ -1006,11 +1291,10 @@ impl App {
                 "Обновить устройства"
             };
             ui.add_enabled_ui(!self.audio_devices_scanning, |ui| {
-                if ui
+                let refresh_btn = ui
                     .small_button(btn_label)
-                    .on_hover_text("Повторно перечислить аудиоустройства в фоне")
-                    .clicked()
-                {
+                    .on_hover_text("Повторно перечислить аудиоустройства в фоне");
+                if refresh_btn.clicked() {
                     refresh_devices = true;
                 }
             });
@@ -1033,13 +1317,13 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(source.label());
                 source_indicator(ui, &status);
-                if matches!(status, crate::audio::SourceStatus::Failed(_))
-                    && ui
+                if matches!(status, crate::audio::SourceStatus::Failed(_)) {
+                    let retry_btn = ui
                         .small_button("Повторить")
-                        .on_hover_text("Пересобрать запись и снова открыть источник")
-                        .clicked()
-                {
-                    retry = true;
+                        .on_hover_text("Пересобрать запись и снова открыть источник");
+                    if retry_btn.clicked() {
+                        retry = true;
+                    }
                 }
             });
             if retry {
@@ -1215,7 +1499,7 @@ impl App {
             }
         }
 
-        if ui
+        let shortcut_btn = ui
             .add_enabled(
                 st.error.is_none(),
                 egui::Button::new(if cfg!(windows) {
@@ -1228,9 +1512,8 @@ impl App {
                 "Информация о Ctrl+Alt+S"
             } else {
                 "Откроет системный редактор KDE для действий replay-rs"
-            })
-            .clicked()
-        {
+            });
+        if shortcut_btn.clicked() {
             self.shortcuts.open_settings();
         }
 
@@ -1320,13 +1603,11 @@ impl App {
                     .hint_text("Поиск по имени файла…")
                     .desired_width(edit_w),
             );
-            if !self.clip_filter.is_empty()
-                && ui
-                    .small_button("×")
-                    .on_hover_text("Очистить поиск")
-                    .clicked()
-            {
-                self.clip_filter.clear();
+            if !self.clip_filter.is_empty() {
+                let clear = ui.small_button("×").on_hover_text("Очистить поиск");
+                if clear.clicked() {
+                    self.clip_filter.clear();
+                }
             }
         });
         ui.add_space(12.0);
@@ -1393,7 +1674,7 @@ impl App {
                 self.viewer = Some(crate::player_view::PlayerView::open(&p, ui.ctx()))
             }
             Some(ClipAction::StartRename(p)) => self.start_rename(p),
-            Some(ClipAction::CommitRename(p, name)) => self.rename_clip(&p, &name),
+            Some(ClipAction::CommitRename(p, name)) => self.rename_clip(&p, &name, Some(ui.ctx())),
             Some(ClipAction::CancelRename) => self.renaming = None,
             None => {}
         }
@@ -1418,15 +1699,27 @@ impl App {
             ViewAction::None => {}
             ViewAction::Close => self.viewer = None,
             ViewAction::Exported(out) => {
-                self.toast(
-                    format!(
-                        "фрагмент сохранён: {} ({} – {})",
-                        file_name(&out.output),
-                        crate::player_view::fmt_time(out.start.nseconds() as f64 / 1e9),
-                        crate::player_view::fmt_time(out.end.nseconds() as f64 / 1e9),
-                    ),
-                    false,
+                let mut rotation_warning = None;
+                if cfg.max_clips_gb > 0.0 {
+                    let dir = out.output.parent().unwrap_or(&cfg.output);
+                    let report = crate::saver::enforce_clips_limit_report(
+                        dir,
+                        cfg.max_clips_gb,
+                        &out.output,
+                    );
+                    rotation_warning = report.warning;
+                }
+                let base_msg = format!(
+                    "фрагмент сохранён: {} ({} – {})",
+                    file_name(&out.output),
+                    crate::player_view::fmt_time(out.start.nseconds() as f64 / 1e9),
+                    crate::player_view::fmt_time(out.end.nseconds() as f64 / 1e9),
                 );
+                if let Some(warn) = rotation_warning {
+                    self.toast(format!("{base_msg} · {warn}"), true);
+                } else {
+                    self.toast(base_msg, false);
+                }
                 self.start_scan(Some(ui.ctx().clone()));
             }
             ViewAction::Notice(text, is_error) => self.toast(text, is_error),
@@ -1593,32 +1886,26 @@ fn clip_row_contents(
         ui.add_space(6.0);
         // С переносом: на узкой карточке «Удалить» вылезал за правый край.
         ui.horizontal_wrapped(|ui| {
-            if ui
+            let view_btn = ui
                 .button("Смотреть")
-                .on_hover_text("Просмотр и обрезка внутри replay-rs")
-                .clicked()
-            {
+                .on_hover_text("Просмотр и обрезка внутри replay-rs");
+            if view_btn.clicked() {
                 *request = Some(ClipAction::View(clip.path.clone()));
             }
-            if ui
-                .button("Открыть")
-                .on_hover_text("Во внешнем плеере")
-                .clicked()
-            {
+            let open_btn = ui.button("Открыть").on_hover_text("Во внешнем плеере");
+            if open_btn.clicked() {
                 crate::platform::open_or_warn(&clip.path);
             }
-            if !is_renaming
-                && ui
+            if !is_renaming {
+                let rename_btn = ui
                     .button("Переименовать")
-                    .on_hover_text("Быстро переименовать файл клипа")
-                    .clicked()
-            {
-                *request = Some(ClipAction::StartRename(clip.path.clone()));
+                    .on_hover_text("Быстро переименовать файл клипа");
+                if rename_btn.clicked() {
+                    *request = Some(ClipAction::StartRename(clip.path.clone()));
+                }
             }
-            if ui
-                .button(egui::RichText::new("Удалить").color(DANGER))
-                .clicked()
-            {
+            let del_btn = ui.button(egui::RichText::new("Удалить").color(DANGER));
+            if del_btn.clicked() {
                 *request = Some(ClipAction::Delete(clip.path.clone()));
             }
         });
@@ -1715,18 +2002,54 @@ fn clip_matches_filter(path: &std::path::Path, query: &str) -> bool {
     file_name(path).to_lowercase().contains(&q.to_lowercase())
 }
 
-/// Проверяет новое имя клипа: сохраняет расширение `.mp4`, запрещает пути и
-/// недопустимые символы, и не даёт перезаписать существующий файл.
-fn validate_rename_target(old_path: &std::path::Path, raw_input: &str) -> Result<PathBuf, String> {
+/// Снимает суффикс `.mp4` без учёта регистра.
+fn strip_mp4_suffix_ci(s: &str) -> &str {
+    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".mp4") {
+        &s[..s.len() - 4]
+    } else {
+        s
+    }
+}
+
+/// Является ли имя (до первой точки, без хвостовых пробелов) зарезервированным
+/// именем устройства Windows (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`,
+/// `LPT0`–`LPT9`, включая надстрочные `¹²³`, `CONIN$`, `CONOUT$`).
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or("").trim_end_matches(' ');
+    if base.is_empty() {
+        return false;
+    }
+    let upper = base.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let rest = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"));
+    if let Some(rest) = rest {
+        let mut chars = rest.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            return ch.is_ascii_digit() || matches!(ch, '\u{00B9}' | '\u{00B2}' | '\u{00B3}');
+        }
+    }
+    false
+}
+
+/// Проверяет новое имя клипа с явным переключением правил Windows (удобно для
+/// кроссплатформенных тестов).
+fn validate_rename_target_for(
+    old_path: &Path,
+    raw_input: &str,
+    windows_rules: bool,
+) -> Result<PathBuf, String> {
     let trimmed = raw_input.trim();
     if trimmed.is_empty() {
         return Err("имя не может быть пустым".into());
     }
-    let stem = trimmed
-        .strip_suffix(".mp4")
-        .or_else(|| trimmed.strip_suffix(".MP4"))
-        .unwrap_or(trimmed)
-        .trim();
+    let stem = strip_mp4_suffix_ci(trimmed).trim();
     if stem.is_empty() || stem == "." || stem == ".." {
         return Err("укажите корректное имя файла".into());
     }
@@ -1740,12 +2063,113 @@ fn validate_rename_target(old_path: &std::path::Path, raw_input: &str) -> Result
     if stem.chars().any(bad_char) {
         return Err("имя содержит недопустимые символы".into());
     }
+    if windows_rules {
+        if stem.chars().all(|c| c == '.' || c == ' ') {
+            return Err("укажите корректное имя файла".into());
+        }
+        if is_windows_reserved_name(stem) {
+            return Err("имя зарезервировано системой Windows".into());
+        }
+    }
+
     let final_name = format!("{stem}.mp4");
-    let target = old_path.with_file_name(final_name);
-    if target != old_path && target.exists() {
+    let target = old_path.with_file_name(&final_name);
+    if target == old_path {
+        return Ok(target);
+    }
+
+    let old_name = old_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let is_case_only = old_name.to_lowercase() == final_name.to_lowercase();
+
+    if windows_rules {
+        // Смена только регистра того же самого файла на Windows разрешена.
+        if !is_case_only {
+            let final_lower = final_name.to_lowercase();
+            if let Some(parent) = old_path.parent() {
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let Some(name_str) = name.to_str() else {
+                            continue;
+                        };
+                        let name_lower = name_str.to_lowercase();
+                        if name_lower == final_lower && name_lower != old_name.to_lowercase() {
+                            return Err("файл с таким именем уже существует".into());
+                        }
+                    }
+                }
+            }
+            if std::fs::symlink_metadata(&target).is_ok() {
+                return Err("файл с таким именем уже существует".into());
+            }
+        }
+    } else if std::fs::symlink_metadata(&target).is_ok() {
         return Err("файл с таким именем уже существует".into());
     }
     Ok(target)
+}
+
+/// Проверяет новое имя клипа: сохраняет расширение `.mp4`, запрещает пути и
+/// недопустимые символы, учитывает правила платформы и не даёт перезаписать
+/// существующий файл.
+fn validate_rename_target(old_path: &Path, raw_input: &str) -> Result<PathBuf, String> {
+    validate_rename_target_for(old_path, raw_input, cfg!(windows))
+}
+
+/// Переименовывает файл без риска молча перезаписать существующий целевой файл
+/// (устраняет TOCTOU между проверкой существования и `rename`).
+fn rename_no_clobber(old_path: &Path, new_path: &Path) -> std::io::Result<()> {
+    if old_path == new_path {
+        return Ok(());
+    }
+    let old_name = old_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let new_name = new_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let same_dir = old_path.parent() == new_path.parent();
+    let case_only = same_dir && old_name.to_lowercase() == new_name.to_lowercase();
+
+    // На регистронезависимой ФС (Windows / casefold) переименование одного и
+    // того же файла со сменой регистра безопасно выполняется через rename.
+    if case_only {
+        if cfg!(windows) {
+            return std::fs::rename(old_path, new_path);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let (Ok(m1), Ok(m2)) = (
+                std::fs::symlink_metadata(old_path),
+                std::fs::symlink_metadata(new_path),
+            ) {
+                if m1.dev() == m2.dev() && m1.ino() == m2.ino() {
+                    return std::fs::rename(old_path, new_path);
+                }
+            }
+        }
+    }
+
+    // Атомарная публикация без перезаписи: hard_link гарантированно вернёт
+    // AlreadyExists, если целевой файл появился конкурентно.
+    match std::fs::hard_link(old_path, new_path) {
+        Ok(()) => {
+            if let Err(e) = std::fs::remove_file(old_path) {
+                let _ = std::fs::remove_file(new_path);
+                return Err(e);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            // Запасной путь для ФС без жёстких ссылок (например FAT32/exFAT).
+            if std::fs::symlink_metadata(new_path).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "target already exists",
+                ));
+            }
+            std::fs::rename(old_path, new_path)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// «1 клип», «3 клипа», «11 клипов».
@@ -1878,6 +2302,10 @@ mod tests {
                 path: PathBuf::from("/tmp/replay_2026-09-24_08-15-49.mp4"),
                 size: 7_500_000,
                 modified: std::time::SystemTime::UNIX_EPOCH,
+                stamp: thumbs::ClipStamp {
+                    size: 7_500_000,
+                    modified_ns: 0,
+                },
                 thumb: None,
             }],
             clip_filter: String::new(),
@@ -1888,7 +2316,7 @@ mod tests {
             toast: None,
             pending_delete: None,
             saving: false,
-            thumb_known: HashSet::new(),
+            thumb_tasks: HashMap::new(),
             thumb_pool: None,
             last_scan: Instant::now(),
             scan_in_flight: false,
@@ -2100,8 +2528,8 @@ mod tests {
                 out.textures_delta.clear();
                 shapes = out.shapes;
             }
-            for label in ["Применить", "Отменить", "есть несохранённые изменения"]
-            {
+            let labels = ["Применить", "Отменить", "есть несохранённые изменения"];
+            for label in labels {
                 let rect = find_text(&shapes, label)
                     .unwrap_or_else(|| panic!("{tab:?}: не найдена надпись «{label}»"));
                 assert!(
@@ -2151,10 +2579,10 @@ mod tests {
     #[test]
     fn viewer_controls_fit_a_windowed_app() {
         gstreamer::init().unwrap();
-        if gstreamer::ElementFactory::find("avdec_h264").is_none()
-            && gstreamer::ElementFactory::find("openh264dec").is_none()
-            && gstreamer::ElementFactory::find("vah264dec").is_none()
-        {
+        let has_decoder = ["avdec_h264", "openh264dec", "vah264dec"]
+            .into_iter()
+            .any(|name| gstreamer::ElementFactory::find(name).is_some());
+        if !has_decoder {
             return;
         }
         let dir = std::env::temp_dir().join(format!("replay-gui-fit-{}", std::process::id()));
@@ -2262,6 +2690,10 @@ mod tests {
             path: PathBuf::from("/tmp/replay_2026-09-24_08-15-49.mp4"),
             size: 7_500_000,
             modified: std::time::SystemTime::UNIX_EPOCH,
+            stamp: thumbs::ClipStamp {
+                size: 7_500_000,
+                modified_ns: 0,
+            },
             thumb: None,
         };
         // Как на живом скриншоте: панель библиотеки ~220 px, содержимое уже.
@@ -2309,6 +2741,10 @@ mod tests {
             path: PathBuf::from("/tmp/replay_2026-01-01_00-00-00.mp4"),
             size: 7_500_000,
             modified: std::time::SystemTime::UNIX_EPOCH,
+            stamp: thumbs::ClipStamp {
+                size: 7_500_000,
+                modified_ns: 0,
+            },
             thumb: None,
         };
         let mut card_rect = egui::Rect::NOTHING;
@@ -2380,6 +2816,7 @@ mod tests {
     #[test]
     fn validate_rename_target_checks_extension_chars_and_collisions() {
         let dir = std::env::temp_dir().join(format!("replay-gui-val-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("replay_a.mp4");
         let b = dir.join("replay_b.mp4");
@@ -2392,6 +2829,10 @@ mod tests {
         );
         assert_eq!(
             validate_rename_target(&a, "  my_clutch.mp4  ").unwrap(),
+            dir.join("my_clutch.mp4")
+        );
+        assert_eq!(
+            validate_rename_target(&a, "my_clutch.Mp4").unwrap(),
             dir.join("my_clutch.mp4")
         );
         // То же самое имя допустимо (превратится в no-op).
@@ -2415,48 +2856,303 @@ mod tests {
     }
 
     #[test]
-    fn rename_clip_moves_file_and_thumbnail() {
+    fn validate_rename_target_handles_windows_reserved_names_and_case_only_renames() {
+        let dir = std::env::temp_dir().join(format!("replay-gui-winval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("clip.mp4");
+        let b = dir.join("Other.mp4");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+
+        // Windows-резервированные имена устройств (с регистром, расширениями и пробелами).
+        for reserved in [
+            "CON",
+            "con",
+            "PRN",
+            "aux",
+            "NUL",
+            "nul.mp4",
+            "CON.clip",
+            "AUX .mp4",
+            "COM0",
+            "COM1",
+            "com9",
+            "LPT0",
+            "lpt1",
+            "LPT9.extra",
+            "COM\u{00B9}",
+            "LPT\u{00B2}",
+            "CONIN$",
+            "conout$",
+        ] {
+            assert!(
+                validate_rename_target_for(&a, reserved, true).is_err(),
+                "Windows-правила должны отклонить {reserved:?}"
+            );
+        }
+
+        // На Unix (windows_rules=false) CON/NUL допустимы — лишних запретов нет.
+        assert_eq!(
+            validate_rename_target_for(&a, "CON", false).unwrap(),
+            dir.join("CON.mp4")
+        );
+        assert_eq!(
+            validate_rename_target_for(&a, "NUL", false).unwrap(),
+            dir.join("NUL.mp4")
+        );
+
+        // Обычные имена, лишь начинающиеся с CON/COM, разрешены и на Windows.
+        assert_eq!(
+            validate_rename_target_for(&a, "console_clutch", true).unwrap(),
+            dir.join("console_clutch.mp4")
+        );
+        assert_eq!(
+            validate_rename_target_for(&a, "COM10", true).unwrap(),
+            dir.join("COM10.mp4")
+        );
+
+        // Коллизия без учёта регистра с другим файлом запрещена по правилам Windows.
+        assert!(validate_rename_target_for(&a, "other", true).is_err());
+        assert!(validate_rename_target_for(&a, "OTHER.MP4", true).is_err());
+
+        // Смена только регистра того же файла разрешена на обеих платформах!
+        assert_eq!(
+            validate_rename_target_for(&a, "Clip", true).unwrap(),
+            dir.join("Clip.mp4")
+        );
+        assert_eq!(
+            validate_rename_target_for(&a, "Clip", false).unwrap(),
+            dir.join("Clip.mp4")
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rename_no_clobber_refuses_to_overwrite_existing_target() {
+        let dir = std::env::temp_dir().join(format!("replay-gui-nocl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        let existing = dir.join("existing.mp4");
+        let fresh = dir.join("fresh.mp4");
+        std::fs::write(&src, b"source-data").unwrap();
+        std::fs::write(&existing, b"precious-data").unwrap();
+
+        let err = rename_no_clobber(&src, &existing).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&src).unwrap(), b"source-data");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"precious-data");
+
+        rename_no_clobber(&src, &fresh).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"source-data");
+
+        // Смена только регистра того же файла работает.
+        let upper = dir.join("Fresh.mp4");
+        rename_no_clobber(&fresh, &upper).unwrap();
+        assert_eq!(std::fs::read(&upper).unwrap(), b"source-data");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rename_clip_moves_file_thumbnail_and_updates_registry() {
         let dir = std::env::temp_dir().join(format!("replay-gui-ren-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let old_clip = dir.join("replay_old.mp4");
         let taken = dir.join("taken.mp4");
         std::fs::write(&old_clip, b"video").unwrap();
         std::fs::write(&taken, b"other").unwrap();
+        crate::saver::register_managed_clip(&old_clip).unwrap();
 
         let old_thumb = thumbs::thumb_path(&old_clip);
         std::fs::create_dir_all(old_thumb.parent().unwrap()).unwrap();
         std::fs::write(&old_thumb, b"jpeg").unwrap();
 
+        let stamp = thumbs::ClipStamp::of_path(&old_clip).unwrap();
         let mut app = test_app(crate::shortcuts::ShortcutState::default(), dir.clone());
         app.clips = vec![Clip {
             path: old_clip.clone(),
             size: 5,
             modified: SystemTime::UNIX_EPOCH,
+            stamp,
             thumb: Some(old_thumb.clone()),
         }];
 
         // Попытка перезаписать существующий файл отклоняется.
-        app.rename_clip(&old_clip, "taken");
+        app.rename_clip(&old_clip, "taken", None);
         assert!(old_clip.exists());
         assert_eq!(app.clips[0].path, old_clip);
+        assert!(crate::saver::is_managed_clip(&old_clip));
 
-        // Корректное переименование переносит и файл, и превью.
-        app.rename_clip(&old_clip, "highlight");
+        // Корректное переименование переносит файл, превью и запись в реестре.
+        app.rename_clip(&old_clip, "highlight", None);
         let new_clip = dir.join("highlight.mp4");
         assert!(!old_clip.exists());
         assert!(new_clip.exists());
         assert_eq!(app.clips[0].path, new_clip);
+        assert!(crate::saver::is_managed_clip(&new_clip));
         let new_thumb = app.clips[0].thumb.clone().expect("превью должно переехать");
         assert!(new_thumb.exists());
         assert!(!old_thumb.exists());
+
+        // Удаление клипа убирает запись из реестра и состояние превью.
+        app.delete_clip(&new_clip, None);
+        assert!(!new_clip.exists());
+        assert!(!crate::saver::is_managed_clip(&new_clip));
+        assert!(!app.thumb_tasks.contains_key(&new_clip));
 
         thumbs::remove_thumb(&new_clip);
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
+    fn thumb_state_machine_retries_transient_stops_on_permanent_and_cleans_stale() {
+        let dir = std::env::temp_dir().join(format!("replay-gui-thumbsm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip_a = dir.join("a.mp4");
+        let clip_b = dir.join("b.mp4");
+        let orphan_thumb = dir.join("orphan.jpg");
+        std::fs::write(&orphan_thumb, b"jpg").unwrap();
+
+        let stamp1 = thumbs::ClipStamp {
+            size: 100,
+            modified_ns: 1000,
+        };
+        let stamp2 = thumbs::ClipStamp {
+            size: 200,
+            modified_ns: 2000,
+        };
+
+        let mut app = test_app(crate::shortcuts::ShortcutState::default(), dir.clone());
+        app.clips = vec![
+            Clip {
+                path: clip_a.clone(),
+                size: 100,
+                modified: SystemTime::UNIX_EPOCH,
+                stamp: stamp1,
+                thumb: None,
+            },
+            Clip {
+                path: clip_b.clone(),
+                size: 100,
+                modified: SystemTime::UNIX_EPOCH,
+                stamp: stamp1,
+                thumb: None,
+            },
+        ];
+
+        let t0 = Instant::now();
+        // 1) Transient ошибки получают backoff и ограничены THUMB_MAX_RETRIES.
+        app.handle_thumb_event(
+            thumbs::ThumbEvent::Started {
+                clip: clip_a.clone(),
+                stamp: Some(stamp1),
+            },
+            None,
+            t0,
+        );
+        assert_eq!(app.thumb_tasks[&clip_a].state, ThumbState::Running);
+
+        for attempt in 1..=THUMB_MAX_RETRIES {
+            app.handle_thumb_event(
+                thumbs::ThumbEvent::Done {
+                    clip: clip_a.clone(),
+                    stamp: Some(stamp1),
+                    result: Err(thumbs::ThumbError::transient("файл ещё пишется")),
+                },
+                None,
+                t0,
+            );
+            let entry = &app.thumb_tasks[&clip_a];
+            assert_eq!(entry.attempts, attempt);
+            match &entry.state {
+                ThumbState::Failed {
+                    kind, next_retry, ..
+                } => {
+                    assert_eq!(*kind, thumbs::ThumbErrorKind::Transient);
+                    if attempt < THUMB_MAX_RETRIES {
+                        assert!(
+                            next_retry.is_some(),
+                            "попытка {attempt} должна ждать повтор"
+                        );
+                    } else {
+                        assert!(
+                            next_retry.is_none(),
+                            "после {THUMB_MAX_RETRIES} попыток повторы должны прекратиться"
+                        );
+                    }
+                }
+                other => panic!("неожиданное состояние: {other:?}"),
+            }
+        }
+
+        // 2) Permanent ошибка НЕ повторяется, пока stamp не изменился.
+        app.handle_thumb_event(
+            thumbs::ThumbEvent::Done {
+                clip: clip_b.clone(),
+                stamp: Some(stamp1),
+                result: Err(thumbs::ThumbError::permanent("битый файл")),
+            },
+            None,
+            t0,
+        );
+        assert!(matches!(
+            &app.thumb_tasks[&clip_b].state,
+            ThumbState::Failed {
+                kind: thumbs::ThumbErrorKind::Permanent,
+                next_retry: None,
+                ..
+            }
+        ));
+
+        // При смене stamp (перезапись файла) запись сбрасывается.
+        app.apply_scanned_clips(
+            dir.clone(),
+            vec![Clip {
+                path: clip_b.clone(),
+                size: 200,
+                modified: SystemTime::UNIX_EPOCH,
+                stamp: stamp2,
+                thumb: None,
+            }],
+            None,
+        );
+        assert!(
+            !app.thumb_tasks.contains_key(&clip_b),
+            "устаревший Permanent должен сброситься при изменении файла"
+        );
+        assert!(
+            !app.thumb_tasks.contains_key(&clip_a),
+            "удалённый клип должен исчезнуть из thumb_tasks"
+        );
+
+        // 3) Опоздавший результат для удалённого клипа/старого stamp удаляет сиротское превью.
+        app.handle_thumb_event(
+            thumbs::ThumbEvent::Done {
+                clip: clip_a.clone(),
+                stamp: Some(stamp1),
+                result: Ok(orphan_thumb.clone()),
+            },
+            None,
+            t0,
+        );
+        assert!(
+            !orphan_thumb.exists(),
+            "сиротское превью от удалённого клипа должно быть удалено"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn background_scan_updates_clips_and_ignores_stale_dir() {
         let dir = std::env::temp_dir().join(format!("replay-gui-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let clip_path = dir.join("replay_bg.mp4");
         std::fs::write(&clip_path, b"12345").unwrap();
@@ -2476,7 +3172,7 @@ mod tests {
         assert!(!app.scan_in_flight);
 
         // Устаревшее сообщение из другой папки не должно затирать текущий список.
-        app.apply_scanned_clips(PathBuf::from("/nonexistent/other"), Vec::new());
+        app.apply_scanned_clips(PathBuf::from("/nonexistent/other"), Vec::new(), None);
         assert_eq!(app.clips.len(), 1);
 
         std::fs::remove_dir_all(&dir).ok();

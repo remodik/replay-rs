@@ -99,10 +99,10 @@ const SAVE_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 /// Уведомление на рабочий стол. Необязательное: нет notify-send — не беда.
 #[cfg(target_os = "linux")]
 fn notify(summary: &str, body: &str) {
-    match std::process::Command::new("notify-send")
+    let spawned = std::process::Command::new("notify-send")
         .args(["--app-name=replay-rs", "--icon=media-record", summary, body])
-        .spawn()
-    {
+        .spawn();
+    match spawned {
         // Ждём в фоне: иначе каждое уведомление оставляло бы зомби.
         Ok(child) => replay_rs::platform::reap(child),
         Err(e) => log::debug!("notify-send недоступен: {e}"),

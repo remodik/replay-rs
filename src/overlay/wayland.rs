@@ -142,20 +142,22 @@ pub fn run(
         let visible = state.ticker.visible(rec, &cfg) && !state.closed;
         if !visible {
             state.destroy_surface();
-        } else if state
-            .surface_cfg
-            .as_ref()
-            .is_none_or(|c| needs_new_surface(c, &cfg))
-        {
-            state.destroy_surface();
-            state.create_surface(&qh, &cfg)?;
+        } else {
+            let recreate = state
+                .surface_cfg
+                .as_ref()
+                .is_none_or(|c| needs_new_surface(c, &cfg));
+            if recreate {
+                state.destroy_surface();
+                state.create_surface(&qh, &cfg)?;
+            }
         }
         if state.surface.is_some() && state.configured {
             let force = std::mem::take(&mut state.dirty);
-            if let Some(canvas) = state
+            let frame = state
                 .ticker
-                .frame(rec, service, &cfg, state.scale as f32, force)
-            {
+                .frame(rec, service, &cfg, state.scale as f32, force);
+            if let Some(canvas) = frame {
                 state.present(&canvas)?;
             }
         }

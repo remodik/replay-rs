@@ -87,11 +87,11 @@ pub struct SoftPainter {
 
 impl SoftPainter {
     pub fn update_textures(&mut self, delta: &egui::TexturesDelta) {
-        for (id, d) in delta
+        let updates = delta
             .set
             .iter()
-            .flat_map(|(id, ds)| ds.iter().map(move |d| (id, d)))
-        {
+            .flat_map(|(id, ds)| ds.iter().map(move |d| (id, d)));
+        for (id, d) in updates {
             let egui::ImageData::Color(img) = &d.image;
             let (w, h) = (img.size[0], img.size[1]);
             match d.pos {
@@ -157,8 +157,8 @@ fn triangle(
     ppp: f32,
     clip: (i64, i64, i64, i64),
 ) {
-    if tex.width == 0 || tex.height == 0 || tex.pixels.len() < tex.width.saturating_mul(tex.height)
-    {
+    let min_pixels = tex.width.saturating_mul(tex.height);
+    if tex.width == 0 || tex.height == 0 || tex.pixels.len() < min_pixels {
         return;
     }
     let p: [(f32, f32); 3] = [
