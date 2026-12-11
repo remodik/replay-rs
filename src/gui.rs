@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -103,6 +104,7 @@ pub struct App {
     rec: Arc<Recorder>,
     service: Arc<CaptureService>,
     shortcuts: Arc<Shortcuts>,
+    shutdown: Arc<AtomicBool>,
     /// Редактируемая копия; применяется кнопкой.
     draft: Config,
     /// Активная вкладка панели настроек.
@@ -152,6 +154,7 @@ impl App {
         service: Arc<CaptureService>,
         shortcuts: Arc<Shortcuts>,
         overlay: Arc<crate::overlay::Overlay>,
+        shutdown: Arc<AtomicBool>,
         #[cfg(target_os = "linux")] tray: Option<Arc<crate::tray::Tray>>,
     ) -> Self {
         crate::platform::install_image_loaders(&cc.egui_ctx);
@@ -170,6 +173,7 @@ impl App {
             rec,
             service,
             shortcuts,
+            shutdown,
             draft,
             settings_tab: SettingsTab::Record,
             audio_devices: crate::audio::AudioDevices::default(),
@@ -726,6 +730,20 @@ fn scan_clips_dir(dir: &std::path::Path) -> Vec<Clip> {
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let shutdown = self.shutdown.load(Ordering::Acquire);
+        #[cfg(windows)]
+        let shutdown = shutdown || self.shortcuts.should_quit();
+        if shutdown {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        self.minimize_instead_of_closing(ctx);
+        // logic вызывается и для свёрнутого окна, когда запрошен repaint.
+        ctx.request_repaint_after(TICK);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
@@ -738,12 +756,6 @@ impl App {
         let ctx = ui.ctx().clone();
         self.drain_messages(&ctx);
         self.rescan_if_stale(&ctx);
-        #[cfg(target_os = "linux")]
-        self.minimize_instead_of_closing(&ctx);
-        #[cfg(windows)]
-        if self.shortcuts.should_quit() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
         // Статус буфера живой, поэтому перерисовываемся по таймеру. На вкладке
         // «Звук» при активном захвате аудио чаще, чтобы VU-метр был плавным.
         let repaint_every =
@@ -2223,6 +2235,7 @@ mod tests {
             rec: Arc::new(Recorder::new(cfg, Some(crate::audio::AudioCodec::Aac))),
             service: Arc::new(CaptureService::inert()),
             shortcuts: Arc::new(Shortcuts::inert(shortcut)),
+            shutdown: Arc::new(AtomicBool::new(false)),
             clips: vec![Clip {
                 path: PathBuf::from("/tmp/replay_2026-09-24_08-15-49.mp4"),
                 size: 7_500_000,

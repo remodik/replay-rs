@@ -4,6 +4,7 @@
 //! последние N секунд без перекодирования.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -260,8 +261,9 @@ fn main() -> Result<()> {
     );
 
     let shortcuts = Arc::new(shortcuts::Shortcuts::spawn(rec.clone()));
+    let shutdown = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "linux")]
-    install_signal_handlers(&rec, &shortcuts, &service)?;
+    install_signal_handlers(&rec, &shortcuts, &shutdown)?;
     #[cfg(windows)]
     anyhow::ensure!(
         shortcuts.available(),
@@ -324,27 +326,42 @@ fn main() -> Result<()> {
 
     if args.run_for > 0.0 {
         let secs = args.run_for;
+        let shutdown = shutdown.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs_f64(secs));
             log::info!("--run-for истёк, выхожу");
-            std::process::exit(0);
+            shutdown.store(true, Ordering::Release);
         });
     }
 
     let result = if args.headless {
-        run_headless(&shortcuts)
+        run_headless(&shortcuts, &shutdown)
     } else {
         run_gui(
             rec.clone(),
             service.clone(),
             shortcuts.clone(),
             overlay.clone(),
+            shutdown.clone(),
             #[cfg(target_os = "linux")]
             tray.clone(),
         )
     };
 
     service.request_stop();
+    #[cfg(target_os = "linux")]
+    if result.is_ok() && shutdown.load(Ordering::Acquire) {
+        // eframe уже закрыл окно и освободил GL-контекст в главном потоке.
+        // У ожидающего диалог портала конвейера может не быть. Сохраняем
+        // ограниченное ожидание даже в этом случае.
+        wait_for_shutdown(&rec, &service);
+        if !service.is_finished() {
+            log::warn!("поток захвата не успел остановиться");
+            let _ = std::fs::remove_file(instance::pidfile());
+            std::process::exit(0);
+        }
+    }
+    drop(overlay);
     drop(service);
     drop(shortcuts);
     #[cfg(target_os = "linux")]
@@ -354,18 +371,35 @@ fn main() -> Result<()> {
     result
 }
 
-fn run_headless(_shortcuts: &shortcuts::Shortcuts) -> Result<()> {
-    // Вся работа в фоновых потоках; главный просто ждёт сигнала.
-    loop {
+fn run_headless(_shortcuts: &shortcuts::Shortcuts, shutdown: &AtomicBool) -> Result<()> {
+    while !shutdown.load(Ordering::Acquire) {
         #[cfg(windows)]
-        {
-            if _shortcuts.should_quit() {
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        if _shortcuts.should_quit() {
+            break;
         }
-        #[cfg(target_os = "linux")]
-        std::thread::park();
+        std::thread::park_timeout(std::time::Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_shutdown(rec: &Recorder, service: &CaptureService) {
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    loop {
+        let saving = rec.is_saving();
+        if service.is_finished() && !saving {
+            break;
+        }
+        let grace = if saving { SAVE_GRACE } else { SHUTDOWN_GRACE };
+        if started.elapsed() >= grace {
+            if saving {
+                log::warn!("сохранение не успело завершиться до выхода");
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -376,10 +410,13 @@ fn run_gui(
     service: Arc<CaptureService>,
     shortcuts: Arc<shortcuts::Shortcuts>,
     overlay: Arc<replay_rs::overlay::Overlay>,
+    shutdown: Arc<AtomicBool>,
     #[cfg(target_os = "linux")] tray: Option<Arc<tray::Tray>>,
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     let background_shortcuts = shortcuts.clone();
+    #[cfg(target_os = "linux")]
+    let background_shutdown = shutdown.clone();
     let options = eframe::NativeOptions {
         // Задаём явно: на этом держится «закрыл окно — запись идёт дальше».
         // При false eframe вызывает process::exit(0) на закрытии окна, и всё
@@ -405,6 +442,7 @@ fn run_gui(
                 service,
                 shortcuts,
                 overlay,
+                shutdown,
                 #[cfg(target_os = "linux")]
                 tray,
             )))
@@ -413,7 +451,7 @@ fn run_gui(
     .map_err(|e| anyhow::anyhow!("не удалось открыть окно: {e}"))?;
 
     #[cfg(target_os = "linux")]
-    return run_headless(&background_shortcuts);
+    return run_headless(&background_shortcuts, &background_shutdown);
     #[cfg(windows)]
     Ok(())
 }
@@ -426,47 +464,42 @@ fn run_gui(
 fn install_signal_handlers(
     rec: &Arc<Recorder>,
     shortcuts: &Arc<shortcuts::Shortcuts>,
-    service: &Arc<CaptureService>,
+    shutdown: &Arc<AtomicBool>,
 ) -> Result<()> {
     use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
     use signal_hook::iterator::Signals;
 
     let mut signals = Signals::new([SIGUSR1, SIGUSR2, SIGINT, SIGTERM])
         .context("не удалось подписаться на сигналы")?;
-    let rec = rec.clone();
-    let shortcuts = shortcuts.clone();
-    let service = service.clone();
+    let rec = Arc::downgrade(rec);
+    let shortcuts = Arc::downgrade(shortcuts);
+    let shutdown = shutdown.clone();
     std::thread::Builder::new()
         .name("signals".into())
         .spawn(move || {
             for sig in signals.forever() {
+                if shutdown.load(Ordering::Acquire) {
+                    continue;
+                }
                 match sig {
                     SIGUSR1 => {
                         // Сохранение в отдельном потоке: не задерживаем
                         // обработку следующих сигналов.
-                        let r = rec.clone();
-                        std::thread::spawn(move || {
-                            if let Err(e) = r.save(None) {
-                                log::error!("сохранение не удалось: {e:#}");
-                            }
-                        });
-                    }
-                    SIGUSR2 => shortcuts.open_settings(),
-                    _ => {
-                        // Даём конвейеру дойти до NULL: иначе VA-кодировщик
-                        // падает с «Failed to encode the frame» посреди кадра.
-                        service.request_stop();
-                        let deadline = std::time::Instant::now() + SAVE_GRACE;
-                        while rec.is_saving() && std::time::Instant::now() < deadline {
-                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        if let Some(rec) = rec.upgrade() {
+                            std::thread::spawn(move || {
+                                if let Err(e) = rec.save(None) {
+                                    log::error!("сохранение не удалось: {e:#}");
+                                }
+                            });
                         }
-                        if rec.is_saving() {
-                            log::warn!("сохранение не успело завершиться до выхода");
-                        }
-                        std::thread::sleep(SHUTDOWN_GRACE);
-                        let _ = std::fs::remove_file(instance::pidfile());
-                        std::process::exit(0);
                     }
+                    SIGUSR2 => {
+                        if let Some(shortcuts) = shortcuts.upgrade() {
+                            shortcuts.open_settings();
+                        }
+                    }
+                    SIGINT | SIGTERM => shutdown.store(true, Ordering::Release),
+                    _ => {}
                 }
             }
         })

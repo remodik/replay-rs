@@ -99,11 +99,18 @@ impl CaptureService {
 
     /// Просит поток захвата остановиться, не дожидаясь его.
     ///
-    /// Нужно из обработчика сигналов: там нельзя ни блокироваться, ни брать
-    /// `&mut`, а рвать процесс на полуслове нельзя — VA-кодировщик ругается
-    /// «Failed to encode the frame», если его убить посреди кадра.
+    /// При выходе даёт конвейеру дойти до NULL, пока главный поток
+    /// дожидается сохранения. Остановка посреди кадра может оборвать
+    /// работу VA-кодировщика.
     pub fn request_stop(&self) {
         let _ = self.tx.send(Command::Stop);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn is_finished(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_none_or(|handle| handle.is_finished())
     }
 
     pub fn stop(&mut self) {
