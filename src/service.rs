@@ -32,10 +32,12 @@ pub enum Mode {
     Desktop,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     /// Пересобрать конвейер под новые настройки.
     Restart,
+    /// Обновить громкость `vol_sys` / `vol_mic` в активном конвейере без перезапуска.
+    UpdateVolume,
     Stop,
 }
 
@@ -87,6 +89,12 @@ impl CaptureService {
     /// Просит поток пересобрать конвейер (после смены fps/битрейта/кодировщика).
     pub fn restart(&self) {
         let _ = self.tx.send(Command::Restart);
+    }
+
+    /// Применяет актуальную громкость источников звука на лету без пересборки
+    /// конвейера и сброса кольцевого буфера.
+    pub fn update_volume(&self) {
+        let _ = self.tx.send(Command::UpdateVolume);
     }
 
     /// Просит поток захвата остановиться, не дожидаясь его.
@@ -145,7 +153,7 @@ fn capture_thread(
             Ok(s) => Some(s),
             Err(e) => {
                 log::error!("портал недоступен: {e:#}");
-                set(CaptureState::Failed(format!("{e:#}")));
+                fail_capture(&rec, &state, format!("{e:#}"));
                 return;
             }
         },
@@ -232,8 +240,13 @@ fn capture_thread(
                 }
                 _ => {
                     log::error!("конвейер захвата остановлен: {e:#}");
-                    set(CaptureState::Failed(format!("{e:#}")));
-                    rx.recv().ok()
+                    fail_capture(&rec, &state, format!("{e:#}"));
+                    loop {
+                        match rx.recv().ok() {
+                            Some(Command::UpdateVolume) => continue,
+                            other => break other,
+                        }
+                    }
                 }
             },
         };
@@ -244,6 +257,7 @@ fn capture_thread(
                 rejected.clear();
                 continue;
             }
+            Some(Command::UpdateVolume) => continue,
             Some(Command::Stop) | None => break,
         }
     }
@@ -321,12 +335,15 @@ fn coalesce(first: Command, rx: &mpsc::Receiver<Command>) -> Command {
     if let Command::Stop = first {
         return Command::Stop;
     }
+    let mut result = first;
     for next in rx.try_iter() {
-        if let Command::Stop = next {
-            return Command::Stop;
+        match next {
+            Command::Stop => return Command::Stop,
+            Command::Restart => result = Command::Restart,
+            Command::UpdateVolume => {}
         }
     }
-    Command::Restart
+    result
 }
 
 /// Кодировщик не открылся или упал в настоящем конвейере.
@@ -464,6 +481,18 @@ fn run_in_context(a: &Attempt<'_>, ctx: &gst::glib::MainContext) -> Result<Optio
     let gst_pipeline =
         match pipeline::build_pipeline_for(cfg, encoder, source, audio_desc.as_deref()) {
             Ok(p) => p,
+            // Выбранное аудиоустройство не удалось применить к источнику —
+            // продолжаем запись видео без него (как при любом отказе источника).
+            Err(e) if e.downcast_ref::<pipeline::AudioDeviceError>().is_some() => {
+                let f = e
+                    .downcast_ref::<pipeline::AudioDeviceError>()
+                    .expect("проверено выше");
+                return Err(SourceFailed {
+                    source: f.source,
+                    reason: f.reason.clone(),
+                }
+                .into());
+            }
             // Проверка прошла, а здесь свойство не принялось — значит, дело
             // в настройках этого кодировщика, пробуем следующий.
             Err(e) if format!("{e:#}").contains("venc") => {
@@ -565,12 +594,22 @@ fn run_in_context(a: &Attempt<'_>, ctx: &gst::glib::MainContext) -> Result<Optio
         *state.lock().expect("состояние захвата отравлено") = CaptureState::Running;
         while !stop.get() {
             ctx.iteration(true);
-            if pending.borrow().is_none() {
+            while pending.borrow().is_none() {
                 match rx.try_recv() {
-                    Err(TryRecvError::Empty) => {}
-                    Ok(cmd) => *pending.borrow_mut() = Some(cmd),
+                    Err(TryRecvError::Empty) => break,
+                    Ok(Command::UpdateVolume) => {
+                        let live_cfg = rec.config();
+                        pipeline::apply_volumes(&gst_pipeline, &live_cfg);
+                    }
+                    Ok(cmd) => {
+                        *pending.borrow_mut() = Some(cmd);
+                        break;
+                    }
                     // GUI уронили — останавливаемся.
-                    Err(TryRecvError::Disconnected) => *pending.borrow_mut() = Some(Command::Stop),
+                    Err(TryRecvError::Disconnected) => {
+                        *pending.borrow_mut() = Some(Command::Stop);
+                        break;
+                    }
                 }
             }
             if pending.borrow().is_some() {
@@ -649,6 +688,12 @@ fn open_screencast() -> Result<portal::ScreenCastSession> {
     Ok(session)
 }
 
+/// Переводит захват в состояние ошибки и сбрасывает активный кодировщик.
+fn fail_capture(rec: &Recorder, state: &Mutex<CaptureState>, msg: String) {
+    rec.set_active_encoder(None, None);
+    *state.lock().expect("состояние захвата отравлено") = CaptureState::Failed(msg);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,5 +720,41 @@ mod tests {
         assert!(matches!(coalesce(Command::Restart, &rx), Command::Stop));
         let (_tx, rx) = mpsc::channel();
         assert!(matches!(coalesce(Command::Stop, &rx), Command::Stop));
+    }
+
+    #[test]
+    fn entering_failed_state_clears_active_encoder() {
+        gst::init().unwrap();
+        let cfg = crate::config::Config {
+            encoder: crate::config::Encoder::Element("x264enc".into()),
+            ..crate::config::Config::default()
+        };
+        let spec = encoders::resolve_quick(&cfg).unwrap();
+        let rec = Recorder::new(cfg, None);
+        rec.set_active_encoder(Some(spec), Some("примечание".into()));
+        assert!(rec.encoder_status().active.is_some());
+
+        let state = Mutex::new(CaptureState::Running);
+        fail_capture(&rec, &state, "ошибка захвата".into());
+
+        assert!(rec.encoder_status().active.is_none());
+        assert!(matches!(
+            *state.lock().unwrap(),
+            CaptureState::Failed(ref msg) if msg == "ошибка захвата"
+        ));
+    }
+
+    #[test]
+    fn coalesce_preserves_restart_and_stop_over_volume_updates() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Command::UpdateVolume).unwrap();
+        tx.send(Command::Restart).unwrap();
+        tx.send(Command::UpdateVolume).unwrap();
+        assert_eq!(coalesce(Command::UpdateVolume, &rx), Command::Restart);
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Command::UpdateVolume).unwrap();
+        tx.send(Command::Stop).unwrap();
+        assert_eq!(coalesce(Command::Restart, &rx), Command::Stop);
     }
 }

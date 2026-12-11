@@ -15,7 +15,8 @@ use windows_sys::Win32::{
             RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
         },
         Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
+            NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         },
         WindowsAndMessaging::*,
     },
@@ -26,7 +27,10 @@ pub const QUIT: u32 = WM_APP + 2;
 pub const CONFIGURE: u32 = WM_APP + 3;
 const OPEN_FOLDER: u32 = WM_APP + 4;
 const TRAY: u32 = WM_APP + 5;
+const NOTIFY: u32 = WM_APP + 6;
 const HOTKEY: i32 = 1;
+
+type BalloonQueue = Arc<Mutex<Vec<(String, String, bool)>>>;
 
 #[derive(Clone, Default)]
 pub struct ShortcutState {
@@ -46,6 +50,7 @@ impl ShortcutState {
 pub struct Shortcuts {
     state: Arc<Mutex<ShortcutState>>,
     quit: Arc<AtomicBool>,
+    notifications: BalloonQueue,
     window: usize,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -57,6 +62,7 @@ impl Shortcuts {
         Self {
             state: Arc::new(Mutex::new(state)),
             quit: Arc::new(AtomicBool::new(false)),
+            notifications: Arc::new(Mutex::new(Vec::new())),
             window: 0,
             thread: None,
         }
@@ -67,11 +73,13 @@ impl Shortcuts {
     pub fn spawn(rec: Arc<Recorder>) -> Self {
         let state = Arc::new(Mutex::new(ShortcutState::default()));
         let quit = Arc::new(AtomicBool::new(false));
+        let notifications = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = mpsc::sync_channel(1);
         let st = state.clone();
         let done = quit.clone();
+        let queue = notifications.clone();
         let thread = std::thread::spawn(move || {
-            if let Err(e) = run(rec, st.clone(), done, tx) {
+            if let Err(e) = run(rec, st.clone(), done, queue, tx) {
                 st.lock().unwrap().error = Some(format!("Windows: {e:#}"));
                 log::error!("Windows integration: {e:#}");
             }
@@ -80,6 +88,7 @@ impl Shortcuts {
         Self {
             state,
             quit,
+            notifications,
             window,
             thread: Some(thread),
         }
@@ -99,6 +108,21 @@ impl Shortcuts {
             unsafe {
                 PostMessageW(self.window as HWND, CONFIGURE, 0, 0);
             }
+        }
+    }
+    /// Неблокирующее уведомление через иконку в трее (`NIF_INFO` / `NIM_MODIFY`).
+    /// Не перехватывает фокус поверх игры и не задерживает поток сохранения.
+    pub fn notify_balloon(&self, title: &str, body: &str, is_error: bool) {
+        if self.window == 0 {
+            return;
+        }
+        self.notifications
+            .lock()
+            .expect("очередь уведомлений отравлена")
+            .push((title.to_owned(), body.to_owned(), is_error));
+        // SAFETY: окно принадлежит нашему потоку интеграции; указателей в сообщении нет.
+        unsafe {
+            PostMessageW(self.window as HWND, NOTIFY, 0, 0);
         }
     }
 }
@@ -139,6 +163,7 @@ pub fn send_command(command: u32) -> Result<()> {
     }
     Ok(())
 }
+/// Модальное окно только для явных диалогов («О сочетании клавиш…», повторный запуск).
 pub fn notify(title: &str, body: &str) {
     // SAFETY: обе строки завершены NUL и живут всё время вызова.
     unsafe {
@@ -148,6 +173,24 @@ pub fn notify(title: &str, body: &str) {
             wide(title).as_ptr(),
             MB_OK | MB_ICONINFORMATION,
         );
+    }
+}
+
+unsafe fn show_balloon(hwnd: HWND, title: &str, body: &str, is_error: bool) {
+    // SAFETY: hwnd валиден и принадлежит текущему потоку; строки NUL-терминированы
+    // и укладываются в фиксированные буферы Win32.
+    unsafe {
+        let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = hwnd;
+        data.uID = 1;
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = if is_error { NIIF_ERROR } else { NIIF_INFO };
+        crate::platform::copy_wide_truncated(title, &mut data.szInfoTitle);
+        crate::platform::copy_wide_truncated(body, &mut data.szInfo);
+        if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
+            log::debug!("не удалось показать уведомление в трее");
+        }
     }
 }
 
@@ -202,6 +245,7 @@ fn run(
     rec: Arc<Recorder>,
     state: Arc<Mutex<ShortcutState>>,
     quit: Arc<AtomicBool>,
+    notifications: BalloonQueue,
     ready: mpsc::SyncSender<usize>,
 ) -> Result<()> {
     // SAFETY: все ресурсы интерфейса создаются, используются и уничтожаются
@@ -259,8 +303,7 @@ fn run(
         icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         icon.uCallbackMessage = TRAY;
         icon.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
-        let tip = wide("replay-rs — Ctrl+Alt+S");
-        icon.szTip[..tip.len()].copy_from_slice(&tip);
+        crate::platform::copy_wide_truncated("replay-rs — Ctrl+Alt+S", &mut icon.szTip);
         if Shell_NotifyIconW(NIM_ADD, &icon) == 0 {
             log::warn!("не удалось добавить иконку в трей");
         }
@@ -287,6 +330,14 @@ fn run(
                     std::thread::spawn(|| {
                         notify("Хоткей replay-rs", "Windows: Ctrl+Alt+S. В этой версии комбинация фиксирована. Если она занята, используйте кнопку сохранения или replay-rs.exe --save.")
                     });
+                }
+                NOTIFY => {
+                    let pending = std::mem::take(
+                        &mut *notifications.lock().expect("очередь уведомлений отравлена"),
+                    );
+                    for (title, body, is_error) in pending {
+                        show_balloon(hwnd, &title, &body, is_error);
+                    }
                 }
                 OPEN_FOLDER => {
                     crate::platform::open_or_warn(&rec.config().output);

@@ -20,9 +20,7 @@ pub fn pidfile() -> PathBuf {
     #[cfg(windows)]
     let dir = crate::config::config_dir();
     #[cfg(not(windows))]
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(crate::config::cache_dir);
+    let dir = crate::config::xdg_dir("XDG_RUNTIME_DIR").unwrap_or_else(crate::config::cache_dir);
     dir.join("replay-rs.pid")
 }
 

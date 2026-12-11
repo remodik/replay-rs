@@ -197,6 +197,19 @@ impl EncoderSpec {
         }
     }
 
+    /// Поддерживает ли кодировщик управление целевым битрейтом.
+    ///
+    /// `VaApiLowPower` работает только в режиме постоянного квантователя (CQP)
+    /// и игнорирует `bitrate`; неизвестные ручные программные элементы также не
+    /// получают параметра битрейта.
+    pub fn supports_bitrate_control(&self) -> bool {
+        match self.backend {
+            Backend::VaApiLowPower => false,
+            Backend::Software => !self.properties(&Config::default()).is_empty(),
+            _ => true,
+        }
+    }
+
     /// Свойства кодировщика под настройки.
     ///
     /// Везде: битрейт, расстояние между ключевыми кадрами в кадрах и
@@ -280,6 +293,14 @@ impl EncoderSpec {
         }
     }
 
+    /// Подбирает postproc под конкретное VA-устройство (`varenderD129postproc`),
+    /// если элемент зарегистрирован; иначе откатывается на общий `vapostproc`.
+    fn va_postproc(&self) -> String {
+        va_postproc_for(&self.element, |name| {
+            gst::ElementFactory::find(name).is_some()
+        })
+    }
+
     /// Цепочка от источника до кодировщика, включая приведение частоты.
     ///
     /// Порядок принципиален: преобразователь стоит ДО videorate.
@@ -292,10 +313,13 @@ impl EncoderSpec {
     /// реально пришедшие кадры, а дубликаты до нужной частоты добавляются после.
     pub fn upstream(&self, fps: u32) -> String {
         match self.upload {
-            Upload::VaMemory => format!(
-                "vapostproc name=vup ! video/x-raw(memory:VAMemory),format=NV12 \
-                 ! videorate ! video/x-raw(memory:VAMemory),format=NV12,framerate={fps}/1"
-            ),
+            Upload::VaMemory => {
+                let postproc = self.va_postproc();
+                format!(
+                    "{postproc} name=vup ! video/x-raw(memory:VAMemory),format=NV12 \
+                     ! videorate ! video/x-raw(memory:VAMemory),format=NV12,framerate={fps}/1"
+                )
+            }
             Upload::System(fmt) => format!(
                 "videoconvert name=vup ! video/x-raw,format={fmt} \
                  ! videorate ! video/x-raw,format={fmt},framerate={fps}/1"
@@ -306,11 +330,29 @@ impl EncoderSpec {
     /// Только преобразование формата под кодировщик, без приведения
     /// частоты: для перекодирования файла, где частота уже задана.
     pub fn convert(&self) -> String {
-        match self.upload {
-            Upload::VaMemory => {
-                "vapostproc name=vup ! video/x-raw(memory:VAMemory),format=NV12".to_owned()
+        self.convert_scaled(None)
+    }
+
+    /// Преобразование формата и опциональное масштабирование до чётного `(w, h)`
+    /// под кодировщик (с `pixel-aspect-ratio=1/1` для точной обрезки со сжатием).
+    pub fn convert_scaled(&self, target_size: Option<(u32, u32)>) -> String {
+        match (self.upload, target_size) {
+            (Upload::VaMemory, None) => {
+                let postproc = self.va_postproc();
+                format!("{postproc} name=vup ! video/x-raw(memory:VAMemory),format=NV12")
             }
-            Upload::System(fmt) => format!("videoconvert name=vup ! video/x-raw,format={fmt}"),
+            (Upload::VaMemory, Some((w, h))) => {
+                let postproc = self.va_postproc();
+                format!(
+                    "{postproc} name=vup ! video/x-raw(memory:VAMemory),format=NV12,width={w},height={h},pixel-aspect-ratio=1/1"
+                )
+            }
+            (Upload::System(fmt), None) => {
+                format!("videoconvert name=vup ! video/x-raw,format={fmt}")
+            }
+            (Upload::System(fmt), Some((w, h))) => format!(
+                "videoconvert name=vup ! videoscale ! video/x-raw,format={fmt},width={w},height={h},pixel-aspect-ratio=1/1"
+            ),
         }
     }
 
@@ -502,6 +544,21 @@ fn va_spec(name: &str) -> Option<EncoderSpec> {
     })
 }
 
+/// Подбирает postproc для VA-кодировщика: `varenderD129h264enc` -> `varenderD129postproc`,
+/// если такой элемент есть в реестре, иначе общий `vapostproc`.
+fn va_postproc_for(element: &str, has_factory: impl Fn(&str) -> bool) -> String {
+    if let Some(after) = element.strip_prefix("varenderD") {
+        let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let candidate = format!("varenderD{}postproc", &after[..digits_len]);
+            if has_factory(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    "vapostproc".to_owned()
+}
+
 /// VA-кодировщики, которые зарегистрировал плагин на этой машине.
 fn va_factories() -> Vec<EncoderSpec> {
     if gst::Registry::get().find_plugin("va").is_none() {
@@ -649,10 +706,10 @@ pub fn probe(spec: &EncoderSpec) -> ProbeOutcome {
         return ProbeOutcome::InitFailed("parse::launch вернул не Pipeline".into());
     };
     let frames = Arc::new(AtomicUsize::new(0));
-    if let Some(pad) = pipeline
+    let pad = pipeline
         .by_name("probe_sink")
-        .and_then(|s| s.static_pad("sink"))
-    {
+        .and_then(|s| s.static_pad("sink"));
+    if let Some(pad) = pad {
         let f = frames.clone();
         pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
             f.fetch_add(1, Ordering::Relaxed);
@@ -834,6 +891,18 @@ pub fn resolve_quick(cfg: &Config) -> Option<EncoderSpec> {
             ok.into_iter().next()
         }
     }
+}
+
+/// Выбирает лучший доступный кодировщик для `codec`, поддерживающий управление
+/// битрейтом (исключая, например, CQP-only `VaApiLowPower`).
+pub fn resolve_bitrate_controlled(codec: VideoCodec) -> Option<EncoderSpec> {
+    let mut ok: Vec<EncoderSpec> = candidates()
+        .into_iter()
+        .filter(|s| s.codec == codec && s.supports_bitrate_control())
+        .filter(|s| gst::ElementFactory::find(&s.element).is_some())
+        .collect();
+    ok.sort_by_key(|s| s.priority());
+    ok.into_iter().next()
 }
 
 /// Таблица для `--list-encoders`.
@@ -1113,5 +1182,61 @@ mod tests {
         };
         let o = probe(&s);
         assert!(matches!(o, ProbeOutcome::Incompatible(_)), "{o:?}");
+    }
+
+    #[test]
+    fn device_specific_va_encoder_uses_matching_postproc_when_available() {
+        assert_eq!(
+            va_postproc_for("varenderD129h264enc", |name| name == "varenderD129postproc"),
+            "varenderD129postproc"
+        );
+        assert_eq!(
+            va_postproc_for("varenderD129h265lpenc", |name| name
+                == "varenderD129postproc"),
+            "varenderD129postproc"
+        );
+        // Если device-specific postproc не зарегистрирован — откатываемся на vapostproc.
+        assert_eq!(
+            va_postproc_for("varenderD129h264enc", |_| false),
+            "vapostproc"
+        );
+        // Обычный VA-кодировщик и сторонние элементы всегда используют vapostproc.
+        assert_eq!(va_postproc_for("vah264enc", |_| true), "vapostproc");
+        assert_eq!(va_postproc_for("qsvh264enc", |_| true), "vapostproc");
+    }
+
+    #[test]
+    fn convert_scaled_adds_videoscale_or_va_caps() {
+        gst::init().unwrap();
+        let sw = spec("x264enc");
+        assert_eq!(sw.convert(), sw.convert_scaled(None));
+        let sw_scaled = sw.convert_scaled(Some((1280, 720)));
+        assert!(sw_scaled.contains("videoconvert name=vup"), "{sw_scaled}");
+        assert!(sw_scaled.contains("videoscale"), "{sw_scaled}");
+        assert!(
+            sw_scaled.contains("width=1280,height=720,pixel-aspect-ratio=1/1"),
+            "{sw_scaled}"
+        );
+
+        let va = spec("vah264enc");
+        let va_scaled = va.convert_scaled(Some((854, 480)));
+        assert!(va_scaled.contains("name=vup"), "{va_scaled}");
+        assert!(va_scaled.contains("memory:VAMemory"), "{va_scaled}");
+        assert!(
+            va_scaled.contains("width=854,height=480,pixel-aspect-ratio=1/1"),
+            "{va_scaled}"
+        );
+    }
+
+    #[test]
+    fn supports_bitrate_control_filters_cqp_and_unknown_elements() {
+        gst::init().unwrap();
+        assert!(spec("x264enc").supports_bitrate_control());
+        assert!(spec("openh264enc").supports_bitrate_control());
+        assert!(spec("vah264enc").supports_bitrate_control());
+        assert!(!spec("vah264lpenc").supports_bitrate_control());
+        assert!(!spec("vah265lpenc").supports_bitrate_control());
+        let unknown = custom_spec("my_unknown_enc", VideoCodec::H264).unwrap();
+        assert!(!unknown.supports_bitrate_control());
     }
 }

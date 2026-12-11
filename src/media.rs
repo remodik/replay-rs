@@ -20,6 +20,12 @@ pub struct StreamInfo {
     pub pad: String,
     /// Имя структуры caps: `video/x-h264`, `audio/mpeg`, `audio/x-opus`.
     pub media: String,
+    /// Частота кадров видеопотока, округлённая до целого. Для звука — `None`.
+    pub fps: Option<u32>,
+    /// Ширина видеокадра в пикселях. Для звука — `None`.
+    pub width: Option<u32>,
+    /// Высота видеокадра в пикселях. Для звука — `None`.
+    pub height: Option<u32>,
 }
 
 impl StreamInfo {
@@ -45,6 +51,18 @@ impl MediaInfo {
     pub fn video(&self) -> Option<&StreamInfo> {
         self.streams.iter().find(|s| s.is_video())
     }
+}
+
+/// Переводит дробь `framerate` из GStreamer caps в целую частоту кадров.
+fn fps_from_fraction(numer: i32, denom: i32) -> Option<u32> {
+    if numer <= 0 || denom <= 0 {
+        return None;
+    }
+    let rounded = (numer as f64 / denom as f64).round();
+    if !rounded.is_finite() || rounded < 1.0 {
+        return None;
+    }
+    Some((rounded as u32).clamp(1, 240))
 }
 
 /// Разбирает mp4: потоки и длительность. Ошибка — для пустого, битого или
@@ -73,15 +91,28 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         let Some(pipeline) = weak.upgrade() else {
             return;
         };
-        let media = pad
-            .current_caps()
-            .and_then(|c| c.structure(0).map(|s| s.name().to_string()))
-            .unwrap_or_default();
+        let caps = pad.current_caps();
+        let structure = caps.as_ref().and_then(|c| c.structure(0));
+        let media = structure.map(|s| s.name().to_string()).unwrap_or_default();
+        let fps = structure
+            .and_then(|s| s.get::<gst::Fraction>("framerate").ok())
+            .and_then(|f| fps_from_fraction(f.numer(), f.denom()));
+        let width = structure
+            .and_then(|s| s.get::<i32>("width").ok())
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let height = structure
+            .and_then(|s| s.get::<i32>("height").ok())
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0);
         st.lock()
             .expect("список потоков отравлен")
             .push(StreamInfo {
                 pad: pad.name().to_string(),
                 media,
+                fps,
+                width,
+                height,
             });
         attach_fakesink(&pipeline, pad);
     });
@@ -136,9 +167,8 @@ pub fn keyframe_at_or_before(path: &Path, t: gst::ClockTime) -> Result<gst::Cloc
             gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_FLUSH,
             move |_, info| {
                 if let Some(gst::PadProbeData::Event(e)) = &info.data {
-                    if e.type_() == gst::EventType::FlushStop
-                        && a.load(std::sync::atomic::Ordering::Acquire)
-                    {
+                    let armed = a.load(std::sync::atomic::Ordering::Acquire);
+                    if e.type_() == gst::EventType::FlushStop && armed {
                         *f.lock().expect("ключевой кадр отравлен") = Some(None);
                     }
                     return gst::PadProbeReturn::Ok;
@@ -205,5 +235,20 @@ fn wait_async_done(pipeline: &gst::Pipeline) -> Result<()> {
             _ => Ok(()),
         },
         None => bail!("файл не разобрался за {} с", PROBE_TIMEOUT.seconds()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fps_fraction_parses_standard_and_rejects_zero() {
+        assert_eq!(fps_from_fraction(60, 1), Some(60));
+        assert_eq!(fps_from_fraction(30000, 1001), Some(30));
+        assert_eq!(fps_from_fraction(144, 1), Some(144));
+        assert_eq!(fps_from_fraction(0, 1), None);
+        assert_eq!(fps_from_fraction(60, 0), None);
+        assert_eq!(fps_from_fraction(-30, 1), None);
     }
 }

@@ -87,11 +87,11 @@ pub struct SoftPainter {
 
 impl SoftPainter {
     pub fn update_textures(&mut self, delta: &egui::TexturesDelta) {
-        for (id, d) in delta
+        let updates = delta
             .set
             .iter()
-            .flat_map(|(id, ds)| ds.iter().map(move |d| (id, d)))
-        {
+            .flat_map(|(id, ds)| ds.iter().map(move |d| (id, d)));
+        for (id, d) in updates {
             let egui::ImageData::Color(img) = &d.image;
             let (w, h) = (img.size[0], img.size[1]);
             match d.pos {
@@ -157,6 +157,10 @@ fn triangle(
     ppp: f32,
     clip: (i64, i64, i64, i64),
 ) {
+    let min_pixels = tex.width.saturating_mul(tex.height);
+    if tex.width == 0 || tex.height == 0 || tex.pixels.len() < min_pixels {
+        return;
+    }
     let p: [(f32, f32); 3] = [
         (v[0].pos.x * ppp, v[0].pos.y * ppp),
         (v[1].pos.x * ppp, v[1].pos.y * ppp),
@@ -256,5 +260,55 @@ mod tests {
             ((p >> 16) & 0xff) <= (p >> 24),
             "цвет больше альфы: {p:08x}"
         );
+    }
+
+    #[test]
+    fn triangle_ignores_empty_texture_without_underflow() {
+        let mut canvas = Canvas::new(8, 8);
+        let verts = [
+            egui::epaint::Vertex {
+                pos: egui::pos2(0.0, 0.0),
+                uv: egui::pos2(0.0, 0.0),
+                color: egui::Color32::WHITE,
+            },
+            egui::epaint::Vertex {
+                pos: egui::pos2(8.0, 0.0),
+                uv: egui::pos2(1.0, 0.0),
+                color: egui::Color32::WHITE,
+            },
+            egui::epaint::Vertex {
+                pos: egui::pos2(0.0, 8.0),
+                uv: egui::pos2(0.0, 1.0),
+                color: egui::Color32::WHITE,
+            },
+        ];
+        let v = [&verts[0], &verts[1], &verts[2]];
+        let clip = (0, 0, 8, 8);
+
+        for tex in [
+            Texture {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            },
+            Texture {
+                width: 0,
+                height: 4,
+                pixels: Vec::new(),
+            },
+            Texture {
+                width: 4,
+                height: 0,
+                pixels: Vec::new(),
+            },
+            Texture {
+                width: 4,
+                height: 4,
+                pixels: vec![egui::Color32::WHITE; 2],
+            },
+        ] {
+            triangle(&mut canvas, &tex, &v, 1.0, clip);
+        }
+        assert!(canvas.pixels.iter().all(|&p| p == 0));
     }
 }

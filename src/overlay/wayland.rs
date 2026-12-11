@@ -142,20 +142,22 @@ pub fn run(
         let visible = state.ticker.visible(rec, &cfg) && !state.closed;
         if !visible {
             state.destroy_surface();
-        } else if state
-            .surface_cfg
-            .as_ref()
-            .is_none_or(|c| needs_new_surface(c, &cfg))
-        {
-            state.destroy_surface();
-            state.create_surface(&qh, &cfg)?;
+        } else {
+            let recreate = state
+                .surface_cfg
+                .as_ref()
+                .is_none_or(|c| needs_new_surface(c, &cfg));
+            if recreate {
+                state.destroy_surface();
+                state.create_surface(&qh, &cfg)?;
+            }
         }
         if state.surface.is_some() && state.configured {
             let force = std::mem::take(&mut state.dirty);
-            if let Some(canvas) = state
+            let frame = state
                 .ticker
-                .frame(rec, service, &cfg, state.scale as f32, force)
-            {
+                .frame(rec, service, &cfg, state.scale as f32, force);
+            if let Some(canvas) = frame {
                 state.present(&canvas)?;
             }
         }
@@ -167,6 +169,38 @@ pub fn run(
 /// Пересоздать поверхность, если поменялось то, что задаётся при создании.
 fn needs_new_surface(old: &OverlayConfig, new: &OverlayConfig) -> bool {
     old.corner != new.corner || old.compact != new.compact || old.interactive != new.interactive
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollOutcome {
+    Timeout,
+    Readable,
+}
+
+/// Разбирает результат `libc::poll` для Wayland-сокета.
+fn classify_poll(n: i32, revents: i16, errno: i32) -> Result<PollOutcome> {
+    if n < 0 {
+        if errno == libc::EINTR {
+            return Ok(PollOutcome::Timeout);
+        }
+        return Err(anyhow::anyhow!(
+            "Wayland: poll: {}",
+            std::io::Error::from_raw_os_error(errno)
+        ));
+    }
+    if n == 0 {
+        return Ok(PollOutcome::Timeout);
+    }
+    // Последнее сообщение композитора может прийти вместе с POLLHUP.
+    if (revents & libc::POLLIN) != 0 && (revents & libc::POLLNVAL) == 0 {
+        return Ok(PollOutcome::Readable);
+    }
+    if (revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+        return Err(anyhow::anyhow!(
+            "Wayland: соединение разорвано (revents={revents:#x})"
+        ));
+    }
+    Ok(PollOutcome::Timeout)
 }
 
 /// Ждёт событий композитора не дольше `timeout` и разбирает их.
@@ -184,9 +218,15 @@ fn wait_events(
             events: libc::POLLIN,
             revents: 0,
         };
+        let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
         // SAFETY: один валидный pollfd на время вызова.
-        let n = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as i32) };
-        if n > 0 && (pfd.revents & libc::POLLIN) != 0 {
+        let n = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        let errno = if n < 0 {
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        } else {
+            0
+        };
+        if matches!(classify_poll(n, pfd.revents, errno)?, PollOutcome::Readable) {
             // Ошибку чтения «нет данных» (EAGAIN) wayland-client прячет сам.
             guard.read().context("Wayland: чтение")?;
         }
@@ -452,3 +492,33 @@ delegate_layer!(State);
 delegate_xdg_shell!(State);
 delegate_xdg_window!(State);
 delegate_registry!(State);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_hangup_and_error_are_reported_as_disconnect() {
+        assert!(classify_poll(1, libc::POLLHUP, 0).is_err());
+        assert!(classify_poll(1, libc::POLLERR, 0).is_err());
+        assert!(classify_poll(1, libc::POLLNVAL, 0).is_err());
+        assert_eq!(
+            classify_poll(1, libc::POLLIN | libc::POLLHUP, 0).unwrap(),
+            PollOutcome::Readable
+        );
+    }
+
+    #[test]
+    fn poll_readable_timeout_and_eintr_behave_normally() {
+        assert_eq!(
+            classify_poll(1, libc::POLLIN, 0).unwrap(),
+            PollOutcome::Readable
+        );
+        assert_eq!(classify_poll(0, 0, 0).unwrap(), PollOutcome::Timeout);
+        assert_eq!(
+            classify_poll(-1, 0, libc::EINTR).unwrap(),
+            PollOutcome::Timeout
+        );
+        assert!(classify_poll(-1, 0, libc::EBADF).is_err());
+    }
+}

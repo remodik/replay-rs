@@ -208,11 +208,8 @@ pub fn synthetic_video(seconds: f64, fps: u32) -> Vec<Frame> {
 /// Отсчёты одной дорожки, по имени пэда qtdemux.
 type Pcm = (String, Vec<f32>);
 
-/// Энергия тонов 440 и 880 Гц в каждой звуковой дорожке mp4, по порядку.
-///
-/// Тесты подают системный звук тоном 440 Гц, а микрофон — 880 Гц: так по
-/// содержимому файла видно, какой источник попал в какую дорожку.
-pub fn audio_tones(path: &Path) -> anyhow::Result<Vec<(f64, f64)>> {
+/// Декодирует каждую звуковую дорожку mp4 в моно PCM F32LE 48 кГц.
+pub fn decode_audio_pcm(path: &Path) -> anyhow::Result<Vec<Vec<f32>>> {
     let pipeline = gst::Pipeline::new();
     let src = gst::ElementFactory::make("filesrc")
         .property("location", path.to_str().unwrap())
@@ -292,14 +289,22 @@ pub fn audio_tones(path: &Path) -> anyhow::Result<Vec<(f64, f64)>> {
         _ => anyhow::bail!("разбор звука {} не закончился", path.display()),
     }
     let all = samples.lock().unwrap();
-    Ok(all
-        .iter()
-        .map(|(_, pcm)| (goertzel(pcm, 440.0), goertzel(pcm, 880.0)))
+    Ok(all.iter().map(|(_, pcm)| pcm.clone()).collect())
+}
+
+/// Энергия тонов 440 и 880 Гц в каждой звуковой дорожке mp4, по порядку.
+///
+/// Тесты подают системный звук тоном 440 Гц, а микрофон — 880 Гц: так по
+/// содержимому файла видно, какой источник попал в какую дорожку.
+pub fn audio_tones(path: &Path) -> anyhow::Result<Vec<(f64, f64)>> {
+    Ok(decode_audio_pcm(path)?
+        .into_iter()
+        .map(|pcm| (goertzel(&pcm, 440.0), goertzel(&pcm, 880.0)))
         .collect())
 }
 
 /// Средняя мощность частоты `freq` в сигнале 48 кГц (алгоритм Гёрцеля).
-fn goertzel(pcm: &[f32], freq: f64) -> f64 {
+pub fn goertzel(pcm: &[f32], freq: f64) -> f64 {
     const BLOCK: usize = 4800;
     let k = 2.0 * (2.0 * std::f64::consts::PI * freq / 48_000.0).cos();
     let mut total = 0.0;

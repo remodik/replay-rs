@@ -3,13 +3,19 @@
 //! На KDE за SNI отвечает `org.kde.StatusNotifierWatcher` (kded6), поэтому
 //! берём ksni напрямую, без GTK-прослойки, которую тянет tray-icon.
 
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem};
 
 use crate::recorder::Recorder;
+
+/// Как часто обновлять подсказку и меню трея в фоне, чтобы KDE Plasma 6
+/// не держала в кеше устаревший размер буфера и статус кодировщика.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct ReplayTray {
     rec: Arc<Recorder>,
@@ -124,9 +130,105 @@ impl ksni::Tray for ReplayTray {
     }
 }
 
-/// Поднимает иконку в трее. Возвращает handle — его нужно держать живым.
-pub fn spawn(rec: Arc<Recorder>) -> Result<ksni::blocking::Handle<ReplayTray>> {
-    ReplayTray { rec }
+/// Живой дескриптор иконки в трее с фоновым и принудительным обновлением.
+///
+/// KDE Plasma 6 кеширует `ToolTip` и `menu` до прихода сигнала об изменении
+/// свойств SNI. Фоновый поток периодически вызывает `handle.update(|_| {})`,
+/// а `refresh()` будит его немедленно — не блокируя GUI и поток сохранения.
+pub struct Tray {
+    wake: Option<mpsc::SyncSender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Tray {
+    /// Запрашивает внеочередное обновление подсказки и меню трея.
+    pub fn refresh(&self) {
+        if let Some(tx) = &self.wake {
+            // Канал на 1 элемент: несколько событий подряд схлопываются в один update.
+            let _ = tx.try_send(());
+        }
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        self.wake.take();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_refresh_loop(rx: mpsc::Receiver<()>, interval: Duration, mut on_tick: impl FnMut() -> bool) {
+    while let Ok(()) | Err(RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
+        if !on_tick() {
+            break;
+        }
+    }
+}
+
+/// Поднимает иконку в трее. Возвращает `Tray` — его нужно держать живым.
+pub fn spawn(rec: Arc<Recorder>) -> Result<Tray> {
+    let handle = ReplayTray { rec }
         .spawn()
-        .context("не удалось зарегистрировать иконку в трее")
+        .context("не удалось зарегистрировать иконку в трее")?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new()
+        .name("tray-refresh".into())
+        .spawn(move || {
+            run_refresh_loop(rx, REFRESH_INTERVAL, || handle.update(|_| {}).is_some());
+            let _ = handle.shutdown();
+        })
+        .context("не удалось запустить поток обновления трея")?;
+    Ok(Tray {
+        wake: Some(tx),
+        worker: Some(worker),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn refresh_loop_handles_wakes_periodic_ticks_and_shutdown() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = ticks.clone();
+
+        let worker = std::thread::spawn(move || {
+            run_refresh_loop(rx, Duration::from_millis(30), || {
+                counter.fetch_add(1, Ordering::AcqRel);
+                true
+            });
+        });
+
+        // Немедленное пробуждение при изменении настроек или после сохранения.
+        tx.try_send(()).unwrap();
+        // Подождём хотя бы один периодический тик вдобавок к немедленному.
+        std::thread::sleep(Duration::from_millis(80));
+        drop(tx);
+        worker.join().unwrap();
+
+        assert!(
+            ticks.load(Ordering::Acquire) >= 2,
+            "ожидалось немедленное и периодическое обновление трея, было {}",
+            ticks.load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn refresh_loop_stops_when_tray_closes() {
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+
+        run_refresh_loop(rx, Duration::from_millis(10), || {
+            counter.fetch_add(1, Ordering::AcqRel);
+            false
+        });
+
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+    }
 }

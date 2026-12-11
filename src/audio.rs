@@ -144,11 +144,17 @@ impl AudioSource {
         format!("level_{}", self.tag())
     }
 
+    /// Имя элемента `volume` в конвейере: `vol_sys`, `vol_mic`.
+    /// По нему громкость меняется на лету без пересборки конвейера.
+    pub fn volume_name(self) -> String {
+        format!("vol_{}", self.tag())
+    }
+
     /// Источник, которому принадлежит элемент с таким именем.
     pub fn from_element_name(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
-            .find(|s| name == s.element_name() || name == s.level_name())
+            .find(|s| name == s.element_name() || name == s.level_name() || name == s.volume_name())
     }
 
     /// Источник, внутри ветки которого живёт объект.
@@ -167,6 +173,171 @@ impl AudioSource {
         }
         None
     }
+}
+
+/// Доступные аудиоустройства системы, разделённые по роли.
+///
+/// Каждый элемент — `(id, display_name)`, где `id` передаётся в свойство
+/// `device` элемента источника (`pulsesrc` / `wasapi2src`) через GObject API.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioDevices {
+    /// Кандидаты для захвата системного звука (мониторы вывода на Linux,
+    /// устройства вывода / loopback на Windows).
+    pub system: Vec<(String, String)>,
+    /// Микрофоны и прочие входные устройства (без мониторов вывода).
+    pub mic: Vec<(String, String)>,
+}
+
+impl AudioDevices {
+    pub fn for_source(&self, source: AudioSource) -> &[(String, String)] {
+        match source {
+            AudioSource::System => &self.system,
+            AudioSource::Mic => &self.mic,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawDevice {
+    factory: String,
+    id: String,
+    display_name: String,
+    is_monitor: bool,
+    is_loopback: bool,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn classify_linux_device(dev: &RawDevice) -> Option<AudioSource> {
+    if dev.factory != "pulsesrc" || dev.id.is_empty() {
+        return None;
+    }
+    if dev.is_monitor || dev.id.ends_with(".monitor") {
+        Some(AudioSource::System)
+    } else {
+        Some(AudioSource::Mic)
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_windows_device(dev: &RawDevice) -> Option<AudioSource> {
+    if dev.id.is_empty() {
+        return None;
+    }
+    match dev.factory.as_str() {
+        // Устройство вывода: его endpoint ID передаётся в `wasapi2src loopback=true`.
+        "wasapi2sink" => Some(AudioSource::System),
+        "wasapi2src" if dev.is_loopback => Some(AudioSource::System),
+        "wasapi2src" => Some(AudioSource::Mic),
+        _ => None,
+    }
+}
+
+fn build_device_list(
+    raw: Vec<RawDevice>,
+    classify: fn(&RawDevice) -> Option<AudioSource>,
+) -> AudioDevices {
+    let mut out = AudioDevices::default();
+    for dev in raw {
+        if dev.id.is_empty() || dev.id.contains('\0') {
+            continue;
+        }
+        let Some(source) = classify(&dev) else {
+            continue;
+        };
+        let label = {
+            let trimmed = dev.display_name.trim();
+            if trimmed.is_empty() {
+                dev.id.clone()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let list = match source {
+            AudioSource::System => &mut out.system,
+            AudioSource::Mic => &mut out.mic,
+        };
+        if !list.iter().any(|(existing, _)| existing == &dev.id) {
+            list.push((dev.id, label));
+        }
+    }
+    out
+}
+
+/// Перечисляет доступные аудиоустройства через `gst::DeviceMonitor`.
+///
+/// Блокирующая операция (опрос звукового сервера): вызывать из фонового потока,
+/// не из главного потока GUI. Требует инициализированного GStreamer.
+pub fn enumerate_devices() -> AudioDevices {
+    use gstreamer::prelude::*;
+
+    let monitor = gstreamer::DeviceMonitor::new();
+    // На Linux с PipeWire `pipewiredeviceprovider` по умолчанию скрывает
+    // `pulsedeviceprovider`, из-за чего пропадают устройства `pulsesrc` и
+    // `.monitor`-источники. `show_all_devices(true)` включает все провайдеры,
+    // а мы отбираем только те, что совместимы с нашим элементом захвата.
+    monitor.set_show_all_devices(true);
+
+    #[cfg(target_os = "linux")]
+    {
+        monitor.add_filter(Some("Audio/Source"), None);
+    }
+    #[cfg(windows)]
+    {
+        monitor.add_filter(Some("Audio/Source"), None);
+        monitor.add_filter(Some("Audio/Sink"), None);
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        monitor.add_filter(Some("Audio/Source"), None);
+    }
+
+    if let Err(e) = monitor.start() {
+        log::warn!("не удалось запустить GStreamer DeviceMonitor: {e}");
+        return AudioDevices::default();
+    }
+    let devices = monitor.devices();
+    monitor.stop();
+
+    let mut raw = Vec::new();
+    for device in devices {
+        let Ok(el) = device.create_element(None) else {
+            continue;
+        };
+        let Some(factory) = el.factory().map(|f| f.name().to_string()) else {
+            continue;
+        };
+        let id = el
+            .find_property("device")
+            .and_then(|_| el.property_value("device").get::<Option<String>>().ok())
+            .flatten()
+            .unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
+        let is_monitor = device
+            .properties()
+            .and_then(|p| p.get::<String>("device.class").ok())
+            .is_some_and(|c| c == "monitor")
+            || id.ends_with(".monitor");
+        let is_loopback = el
+            .find_property("loopback")
+            .and_then(|_| el.property_value("loopback").get::<bool>().ok())
+            .unwrap_or(false);
+        raw.push(RawDevice {
+            factory,
+            id,
+            display_name: device.display_name().to_string(),
+            is_monitor,
+            is_loopback,
+        });
+    }
+
+    #[cfg(windows)]
+    let classify = classify_windows_device;
+    #[cfg(not(windows))]
+    let classify = classify_linux_device;
+
+    build_device_list(raw, classify)
 }
 
 /// Что лежит в звуковой дорожке клипа.
@@ -210,12 +381,46 @@ pub struct TrackPlan {
 
 /// Порог, ниже которого пик считаем тишиной, дБFS.
 pub const SILENCE_DB: f32 = -60.0;
+/// Порог жёлтой зоны VU-метра, дБFS.
+pub const WARN_DB: f32 = -12.0;
+/// Порог красной зоны VU-метра, дБFS.
+pub const PEAK_DB: f32 = -3.0;
 /// Сколько можно не получать измерений, прежде чем сказать «нет данных».
-/// `level` присылает их раз в `LEVEL_INTERVAL`, поэтому запас трёхкратный.
 const STALE_AFTER_MS: u64 = 1500;
-/// Как часто `level` присылает уровень. Чаще не нужно: это индикатор, а не
-/// измерительный прибор, и каждое сообщение — пробуждение потока захвата.
-pub const LEVEL_INTERVAL_NS: u64 = 500_000_000;
+/// Как часто `level` присылает уровень. 150 мс достаточно для живого VU-метра
+/// и не нагружает поток захвата лишними пробуждениями.
+pub const LEVEL_INTERVAL_NS: u64 = 150_000_000;
+
+/// Зона уровня для цветовой индикации VU-метра.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelZone {
+    /// До `-12 дБ` — нормальный уровень (акцент).
+    Normal,
+    /// От `-12 дБ` до `-3 дБ` — высокий уровень (жёлтый).
+    High,
+    /// Выше `-3 дБ` — близко к клиппингу (красный).
+    Peak,
+}
+
+/// Нормализованный уровень сигнала `0.0..=1.0` по шкале `SILENCE_DB..=0.0` (`-60..=0 дБ`).
+pub fn peak_db_normalized(peak_db: f32) -> f32 {
+    if !peak_db.is_finite() {
+        return 0.0;
+    }
+    ((peak_db - SILENCE_DB) / -SILENCE_DB).clamp(0.0, 1.0)
+}
+
+/// Цветовая зона уровня сигнала по `peak_db`:
+/// акцент до `-12 дБ`, жёлтый до `-3 дБ`, красный выше `-3 дБ`.
+pub fn peak_db_zone(peak_db: f32) -> LevelZone {
+    if !peak_db.is_finite() || peak_db <= WARN_DB {
+        LevelZone::Normal
+    } else if peak_db <= PEAK_DB {
+        LevelZone::High
+    } else {
+        LevelZone::Peak
+    }
+}
 
 fn now_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -295,12 +500,12 @@ impl SourceMeter {
     }
 
     pub fn status(&self) -> SourceStatus {
-        if let Some(reason) = self
+        let failure = self
             .failure
             .lock()
             .expect("состояние источника отравлено")
-            .clone()
-        {
+            .clone();
+        if let Some(reason) = failure {
             return SourceStatus::Failed(reason);
         }
         if !self.active.load(Ordering::Acquire) {
@@ -407,6 +612,19 @@ impl AudioRingBuffer {
             .iter()
             .skip(start)
             .take_while(|f| f.pts <= to_pts)
+            .cloned()
+            .collect()
+    }
+
+    /// Кадры строго после `after_pts` и не позже `to_pts`.
+    ///
+    /// Используется при двухфазном снимке сохранения: начало окна снимается до
+    /// ожидания `wait_for_audio` (защита от вытеснения), а хвост добирается
+    /// после ожидания без дублирования кадров.
+    pub fn snapshot_after(&self, after_pts: i64, to_pts: i64) -> Vec<Frame> {
+        self.frames
+            .iter()
+            .filter(|f| f.pts > after_pts && f.pts <= to_pts)
             .cloned()
             .collect()
     }
@@ -570,5 +788,185 @@ mod tests {
         buf.set_limits(5.0, 1 << 30);
         let span = buf.stats().nanos;
         assert!(span <= 5 * NS + FRAME_NS, "{span}");
+    }
+
+    #[test]
+    fn volume_names_and_lookup_match_sources() {
+        assert_eq!(AudioSource::System.volume_name(), "vol_sys");
+        assert_eq!(AudioSource::Mic.volume_name(), "vol_mic");
+        assert_eq!(
+            AudioSource::from_element_name("vol_sys"),
+            Some(AudioSource::System)
+        );
+        assert_eq!(
+            AudioSource::from_element_name("vol_mic"),
+            Some(AudioSource::Mic)
+        );
+    }
+
+    #[test]
+    fn vu_meter_normalization_and_zones() {
+        assert_eq!(peak_db_normalized(-60.0), 0.0);
+        assert_eq!(peak_db_normalized(-90.0), 0.0);
+        assert_eq!(peak_db_normalized(0.0), 1.0);
+        assert_eq!(peak_db_normalized(6.0), 1.0);
+        assert_eq!(peak_db_normalized(f32::NAN), 0.0);
+        assert_eq!(peak_db_normalized(f32::NEG_INFINITY), 0.0);
+        assert!((peak_db_normalized(-30.0) - 0.5).abs() < 1e-6);
+        assert!((peak_db_normalized(-12.0) - 0.8).abs() < 1e-6);
+        assert!((peak_db_normalized(-3.0) - 0.95).abs() < 1e-6);
+
+        assert_eq!(peak_db_zone(-60.0), LevelZone::Normal);
+        assert_eq!(peak_db_zone(-12.0), LevelZone::Normal);
+        assert_eq!(peak_db_zone(-11.9), LevelZone::High);
+        assert_eq!(peak_db_zone(-3.0), LevelZone::High);
+        assert_eq!(peak_db_zone(-2.9), LevelZone::Peak);
+        assert_eq!(peak_db_zone(0.0), LevelZone::Peak);
+        assert_eq!(peak_db_zone(f32::NAN), LevelZone::Normal);
+    }
+
+    #[test]
+    fn linux_device_classification_splits_monitors_and_mics_and_ignores_other_factories() {
+        let raw = vec![
+            RawDevice {
+                factory: "pulsesrc".into(),
+                id: "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor".into(),
+                display_name: "Monitor of Built-in Audio Analog Stereo".into(),
+                is_monitor: false,
+                is_loopback: false,
+            },
+            RawDevice {
+                factory: "pulsesrc".into(),
+                id: "virtual_sink_mon".into(),
+                display_name: "  ".into(),
+                is_monitor: true,
+                is_loopback: false,
+            },
+            RawDevice {
+                factory: "pulsesrc".into(),
+                id: "alsa_input.usb-Blue_Yeti-00.mono-fallback".into(),
+                display_name: "Blue Yeti Microphone".into(),
+                is_monitor: false,
+                is_loopback: false,
+            },
+            // Дубликат того же ID должен отброситься.
+            RawDevice {
+                factory: "pulsesrc".into(),
+                id: "alsa_input.usb-Blue_Yeti-00.mono-fallback".into(),
+                display_name: "Blue Yeti Duplicate".into(),
+                is_monitor: false,
+                is_loopback: false,
+            },
+            // Устройства других провайдеров (pipewiresrc/alsasrc) несовместимы с pulsesrc.
+            RawDevice {
+                factory: "pipewiresrc".into(),
+                id: "42".into(),
+                display_name: "PipeWire Node".into(),
+                is_monitor: false,
+                is_loopback: false,
+            },
+            // Невалидные ID (пустой или с NUL) игнорируются.
+            RawDevice {
+                factory: "pulsesrc".into(),
+                id: "bad\0id".into(),
+                display_name: "Bad".into(),
+                is_monitor: false,
+                is_loopback: false,
+            },
+        ];
+
+        let devices = build_device_list(raw, classify_linux_device);
+        assert_eq!(
+            devices.for_source(AudioSource::System),
+            &[
+                (
+                    "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor".into(),
+                    "Monitor of Built-in Audio Analog Stereo".into(),
+                ),
+                ("virtual_sink_mon".into(), "virtual_sink_mon".into()),
+            ]
+        );
+        assert_eq!(
+            devices.for_source(AudioSource::Mic),
+            &[(
+                "alsa_input.usb-Blue_Yeti-00.mono-fallback".into(),
+                "Blue Yeti Microphone".into(),
+            )]
+        );
+    }
+
+    #[test]
+    fn windows_device_classification_splits_outputs_loopbacks_and_mics() {
+        let raw = vec![
+            RawDevice {
+                factory: "wasapi2sink".into(),
+                id: "{0.0.0.00000000}.{speakers-guid}".into(),
+                display_name: "Speakers (Realtek Audio)".into(),
+                is_monitor: false,
+                is_loopback: false,
+            },
+            RawDevice {
+                factory: "wasapi2src".into(),
+                id: "{0.0.0.00000000}.{headphones-guid}".into(),
+                display_name: "Headphones (Loopback)".into(),
+                is_monitor: false,
+                is_loopback: true,
+            },
+            // Дубликат того же устройства вывода в loopback не должен двоиться.
+            RawDevice {
+                factory: "wasapi2src".into(),
+                id: "{0.0.0.00000000}.{speakers-guid}".into(),
+                display_name: "Speakers Loopback".into(),
+                is_monitor: false,
+                is_loopback: true,
+            },
+            RawDevice {
+                factory: "wasapi2src".into(),
+                id: "{0.0.1.00000000}.{mic-guid}".into(),
+                display_name: "USB Microphone".into(),
+                is_monitor: false,
+                is_loopback: false,
+            },
+            RawDevice {
+                factory: "directsoundsrc".into(),
+                id: "legacy".into(),
+                display_name: "Legacy".into(),
+                is_monitor: false,
+                is_loopback: false,
+            },
+        ];
+
+        let devices = build_device_list(raw, classify_windows_device);
+        assert_eq!(
+            devices.system,
+            vec![
+                (
+                    "{0.0.0.00000000}.{speakers-guid}".into(),
+                    "Speakers (Realtek Audio)".into(),
+                ),
+                (
+                    "{0.0.0.00000000}.{headphones-guid}".into(),
+                    "Headphones (Loopback)".into(),
+                ),
+            ]
+        );
+        assert_eq!(
+            devices.mic,
+            vec![(
+                "{0.0.1.00000000}.{mic-guid}".into(),
+                "USB Microphone".into(),
+            )]
+        );
+    }
+
+    #[test]
+    fn enumerate_devices_runs_without_panicking() {
+        gstreamer::init().unwrap();
+        let devices = enumerate_devices();
+        for (id, label) in devices.system.iter().chain(devices.mic.iter()) {
+            assert!(!id.is_empty());
+            assert!(!id.contains('\0'));
+            assert!(!label.is_empty());
+        }
     }
 }
