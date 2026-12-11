@@ -120,7 +120,7 @@ impl ksni::Tray for ReplayTray {
                 activate: Box::new(|_: &mut Self| {
                     // SAFETY: raise лишь ставит сигнал нашему же процессу.
                     if unsafe { libc::raise(libc::SIGTERM) } != 0 {
-                        std::process::exit(0);
+                        log::warn!("не удалось отправить сигнал завершения replay-rs");
                     }
                 }),
                 ..Default::default()
